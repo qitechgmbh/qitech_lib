@@ -5,6 +5,10 @@
 //! `end_rx - start_rx` of the subdevice passed in. Every transition succeeds, and each `tx_rx`
 //! hands the inputs the subdevices send to the master and the outputs from `write_outputs` to
 //! the subdevices.
+//!
+//! With [`MockMaster::listen`], the process data can be changed from outside over a unix
+//! socket, e.g. `socat - UNIX-CONNECT:/tmp/mock.sock`. Every line is one
+//! [`MockMaster::command`], answered with one line, or one per subdevice for `list`.
 
 use crate::al_diagnostics::SubDeviceAlStatus;
 use crate::sdo::EthercatSdoBytes;
@@ -13,6 +17,12 @@ use crate::{
 };
 use std::collections::HashMap;
 use std::time::Duration;
+#[cfg(unix)]
+use std::{
+    io::{ErrorKind, Read, Write},
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
+};
 
 /// Configured address of the first subdevice on the bus.
 pub const FIRST_ADDRESS: u16 = 0x1000;
@@ -35,11 +45,161 @@ pub struct MockMaster {
     op_requested: bool,
     cycle_time: Duration,
     dc_system_time: u64,
+    #[cfg(unix)]
+    socket: Option<Socket>,
+}
+
+#[cfg(unix)]
+struct Socket {
+    path: PathBuf,
+    listener: UnixListener,
+    /// Each client with the bytes it sent after its last complete line.
+    clients: Vec<(UnixStream, Vec<u8>)>,
+}
+
+#[cfg(unix)]
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 impl MockMaster {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Accepts commands on a unix socket at `path`, replacing a file left there. They are
+    /// handled with every `tx_rx`, or by calling [`poll_socket`](Self::poll_socket).
+    #[cfg(unix)]
+    pub fn listen(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let path = path.as_ref().to_path_buf();
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path)?;
+        listener.set_nonblocking(true)?;
+        self.socket = Some(Socket {
+            path,
+            listener,
+            clients: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Accepts new clients and answers the complete lines they sent, without blocking.
+    #[cfg(unix)]
+    pub fn poll_socket(&mut self) {
+        let Some(mut socket) = self.socket.take() else {
+            return;
+        };
+
+        while let Ok((stream, _)) = socket.listener.accept() {
+            if stream.set_nonblocking(true).is_ok() {
+                socket.clients.push((stream, Vec::new()));
+            }
+        }
+
+        socket.clients.retain_mut(|(stream, buffer)| {
+            let mut chunk = [0u8; 256];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => return false,
+                    Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(_) => return false,
+                }
+            }
+            while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=end).collect();
+                let reply = match self.command(&String::from_utf8_lossy(&line)) {
+                    Ok(reply) => reply,
+                    Err(e) => format!("err: {e}"),
+                };
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                    return false;
+                }
+            }
+            true
+        });
+
+        self.socket = Some(socket);
+    }
+
+    /// Runs one command. Numbers are hex (`0x1000`) or decimal, `offset` is the byte in the
+    /// subdevice's PDO where the bytes go:
+    /// - `set in <address> <offset> <byte>...`: what the subdevice sends from the next `tx_rx` on
+    /// - `set out <address> <offset> <byte>...`: forces outputs until the client sends new ones
+    /// - `get in|out <address>`: the PDO bytes in hex
+    /// - `list`: every subdevice with its identity and process data
+    pub fn command(&mut self, line: &str) -> Result<String, String> {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words.as_slice() {
+            ["list"] => Ok(self
+                .subdevices
+                .iter()
+                .map(|subdevice| {
+                    format!(
+                        "{:#06x} vendor={:#x} product={:#x} in=[{}] out=[{}]",
+                        subdevice.device_address,
+                        subdevice.vendor,
+                        subdevice.product_id,
+                        hex(&self.subdevice_inputs[subdevice.start_tx..subdevice.end_tx]),
+                        hex(&self.subdevice_outputs[subdevice.start_rx..subdevice.end_rx]),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")),
+            ["get", image, address] => {
+                let subdevice = *self
+                    .subdevice(parse_number(address)?)
+                    .map_err(|e| e.to_string())?;
+                match *image {
+                    "in" => Ok(hex(
+                        &self.subdevice_inputs[subdevice.start_tx..subdevice.end_tx]
+                    )),
+                    "out" => Ok(hex(
+                        &self.subdevice_outputs[subdevice.start_rx..subdevice.end_rx]
+                    )),
+                    _ => Err(format!("unknown image {image:?}, expected in or out")),
+                }
+            }
+            ["set", image, address, offset, bytes @ ..] if !bytes.is_empty() => {
+                let subdevice = *self
+                    .subdevice(parse_number(address)?)
+                    .map_err(|e| e.to_string())?;
+                let offset: usize = parse_number(offset)?;
+                let bytes = bytes
+                    .iter()
+                    .map(|byte| parse_number(byte))
+                    .collect::<Result<Vec<u8>, _>>()?;
+                let (images, range) = match *image {
+                    "in" => (
+                        vec![&mut self.subdevice_inputs],
+                        subdevice.start_tx..subdevice.end_tx,
+                    ),
+                    "out" => (
+                        vec![&mut self.outputs, &mut self.subdevice_outputs],
+                        subdevice.start_rx..subdevice.end_rx,
+                    ),
+                    _ => return Err(format!("unknown image {image:?}, expected in or out")),
+                };
+                if offset + bytes.len() > range.len() {
+                    return Err(format!(
+                        "{} bytes at offset {offset} do not fit into the {} byte PDO",
+                        bytes.len(),
+                        range.len()
+                    ));
+                }
+                let start = range.start + offset;
+                for image in images {
+                    image[start..start + bytes.len()].copy_from_slice(&bytes);
+                }
+                Ok("ok".to_string())
+            }
+            _ => Err(
+                "expected set in|out <address> <offset> <byte>..., get in|out <address> or list"
+                    .to_string(),
+            ),
+        }
     }
 
     /// Plugs `subdevice` in at the end of the bus and returns the address it gets.
@@ -111,6 +271,25 @@ impl MockMaster {
     }
 }
 
+fn parse_number<T: TryFrom<u64>>(word: &str) -> Result<T, String> {
+    let parsed = match word.strip_prefix("0x") {
+        Some(hex) => u64::from_str_radix(hex, 16),
+        None => word.parse(),
+    };
+    parsed
+        .ok()
+        .and_then(|number| T::try_from(number).ok())
+        .ok_or_else(|| format!("invalid number {word:?}"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl EthercatMaster for MockMaster {
     fn init(&mut self, _interface: &str) -> Result<(), EthercatErr> {
         self.op_requested = false;
@@ -136,6 +315,9 @@ impl EthercatMaster for MockMaster {
     }
 
     fn tx_rx(&mut self) -> Result<TxRxResult, EthercatErr> {
+        #[cfg(unix)]
+        self.poll_socket();
+        
         self.inputs.copy_from_slice(&self.subdevice_inputs);
         self.subdevice_outputs.copy_from_slice(&self.outputs);
         self.dc_system_time += self.cycle_time.as_nanos() as u64;
@@ -298,6 +480,63 @@ mod tests {
             master.sdo_read::<u8>(a, 0x8000, 1),
             Err(ChannelError::UnknownSubdevice(_))
         ));
+    }
+
+    #[test]
+    fn commands_set_and_get_bytes() {
+        let mut master = MockMaster::new();
+        let input = master.add_subdevice(subdevice(1, 3, 0));
+        let output = master.add_subdevice(subdevice(2, 0, 1));
+
+        assert_eq!(master.command("set in 0x1000 1 0xAB 205").unwrap(), "ok");
+        assert_eq!(
+            master.subdevice_inputs_mut(input).unwrap(),
+            [0x00, 0xAB, 0xCD]
+        );
+        assert_eq!(master.command("get in 4096").unwrap(), "00 ab cd");
+
+        master.command("set out 0x1001 0 0x08").unwrap();
+        assert_eq!(master.subdevice_outputs(output).unwrap(), [0x08]);
+        master.tx_rx().unwrap();
+        assert_eq!(master.subdevice_outputs(output).unwrap(), [0x08]);
+        master.command("set out 0x1001 0 0").unwrap();
+        assert_eq!(master.command("get out 0x1001").unwrap(), "00");
+
+        assert!(master.command("set in 0x1000 2 1 1").is_err());
+        assert!(master.command("set in 0x1002 0 1").is_err());
+        assert!(master.command("set in 0x1000 0 256").is_err());
+        assert!(master.command("set in 0x1000 0").is_err());
+        assert!(master.command("bogus").is_err());
+        assert_eq!(master.command("list").unwrap().lines().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_commands() {
+        use std::io::{BufRead, BufReader, Write};
+
+        let path = std::env::temp_dir().join(format!("qitech_mock_{}.sock", std::process::id()));
+        let mut master = MockMaster::new();
+        let input = master.add_subdevice(subdevice(1, 1, 0));
+        master.listen(&path).unwrap();
+
+        let mut client = UnixStream::connect(&path).unwrap();
+        client
+            .write_all(b"set in 0x1000 0 0x01\nget in 0x1000\n")
+            .unwrap();
+        master.tx_rx().unwrap();
+
+        let mut reader = BufReader::new(client);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "ok\n");
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "01\n");
+        assert_eq!(master.subdevice_inputs_mut(input).unwrap(), [0x01]);
+
+        drop(master);
+        assert!(!path.exists());
     }
 
     #[test]
