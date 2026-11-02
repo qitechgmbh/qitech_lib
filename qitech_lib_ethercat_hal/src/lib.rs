@@ -6,7 +6,7 @@ pub mod debugging;
 pub mod device;
 pub mod ecat_channel_impl;
 pub mod error;
-//pub(crate) mod ethercrab_impl;
+pub(crate) mod ethercrab_impl;
 pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
@@ -17,6 +17,7 @@ pub mod shared_config;
 
 use al_diagnostics::{TransitionLog, TransitionReport};
 pub use error::{ChannelError, DeviceError, Error, EthercatErr, InterfaceError, PdoError};
+pub use ethercrab_impl::EtherCrabMaster;
 use ethercrab::PduStorage;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
@@ -146,9 +147,10 @@ pub trait EthercatMaster : Send {
     /// Init → PreOp: find the subdevices, which `get_subdevices` lists afterwards.
     fn init(&mut self, interface : &str) -> Result<(), EthercatErr>;
     
-    /// PreOp → PreOp with process data, including any static DC sync at `cycle_time`.
+    /// PreOp → PreOp with process data, cycling at `cycle_time` from here on.
     fn into_pre_op_pdi(&mut self, cycle_time: Duration) -> Result<(), EthercatErr>;
-    
+
+    /// Static DC sync, then SYNC0 as configured.
     fn configure_dc_sync(&mut self, config: &DcConfiguration) -> Result<(), EthercatErr>;
     
     /// → SafeOp. Afterwards `get_subdevices` has the process image ranges.
@@ -932,10 +934,13 @@ impl Default for MasterConfiguration {
 }
 
 pub fn init_ethercat(
-    _interface_name: &str,
-    _config: Option<MasterConfiguration>,
+    interface_name: &str,
+    config: Option<MasterConfiguration>,
 ) -> EtherCATControl<TripleBufConsumer, Arc<Mailbox>> {
-    todo!("pass EtherCrabMaster to init_ethercat_with once ethercrab_impl compiles again")
+    let rt_config = config
+        .as_ref()
+        .and_then(|config| config.realtime_optimizations.clone());
+    init_ethercat_with(EtherCrabMaster::new(rt_config), interface_name, config)
 }
 
 /// Like [`init_ethercat`], but the state machine drives `master`, e.g. a

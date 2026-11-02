@@ -117,6 +117,9 @@ pub enum ChannelError {
         #[source]
         source: ethercrab::error::Error,
     },
+    /// The master can not do this in its current state, e.g. configure subdevices outside PreOp.
+    #[error("{0} is not possible in the current state of the master")]
+    WrongState(&'static str),
     /// The operation failed on the bus.
     #[error(transparent)]
     Ethercrab(#[from] ethercrab::error::Error),
@@ -187,6 +190,14 @@ pub enum EthercatErr {
     /// The state machine thread panicked and is no longer running.
     #[error("EtherCAT state machine panicked: {0}")]
     Panicked(String),
+    /// The master was asked for something its current state does not allow, e.g. `tx_rx`
+    /// before PreOp with process data.
+    #[error("{0} is not possible in the current state of the master")]
+    WrongState(&'static str),
+    #[error("only one master can run per process")]
+    PduStorageInUse,
+    #[error(transparent)]
+    Ethercrab(#[from] ethercrab::error::Error),
 }
 
 /// Any error of this crate.

@@ -70,7 +70,7 @@ where
             request.device_address,
             request.sdo_index.index as u16,
             request.sdo_index.sub_index as u8,
-            u32::from_le_bytes(request.data),
+            i32::from_le_bytes(request.data),
         ),
     }
 }
