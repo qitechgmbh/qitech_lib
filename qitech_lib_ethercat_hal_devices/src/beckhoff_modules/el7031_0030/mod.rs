@@ -70,10 +70,8 @@ impl EthercatDeviceProcessing for EL7031_0030 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        // reset errors
-        if stm_status.error {
-            stm_control.reset = true;
-        }
+        // Mirror status.error rather than latching so rising-edge (0 -> 1) resets re-arm.
+        stm_control.reset = stm_status.error;
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -412,5 +410,64 @@ impl IdentifiedDevice for EL7031_0030 {
             product: 0x1b773052,
             revisions: &[0x10001E],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::beckhoff_modules::el7031_0030::pdo::EL7031_0030PredefinedPdoAssignment;
+    use bitvec::prelude::*;
+    use qitech_lib_ethercat_hal::device::EthercatDevice;
+
+    #[test]
+    fn output_pre_process_clears_reset_and_updates_wire_bit() {
+        let mut configuration = EL7031_0030Configuration::default();
+        configuration.pdo_assignment = EL7031_0030PredefinedPdoAssignment::VelocityControlCompact;
+        configuration.stm_features.operation_mode = EL70x1OperationMode::DirectVelocity;
+        let mut dev = EL7031_0030 {
+            txpdo: configuration.txpdo_assignment(),
+            rxpdo: configuration.rxpdo_assignment(),
+            configuration,
+            counter_wrapper: CounterWrapperU16U128::new(),
+        };
+        dev.set_output(
+            0,
+            StepperVelocityEL70x1Output {
+                velocity: -456,
+                enable: true,
+                reduce_torque: false,
+                reset: false,
+                set_counter: None,
+            },
+        )
+        .unwrap();
+
+        let mut buf = [0u8; 8];
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        dev.output_pre_process().unwrap();
+        assert!(!dev.rxpdo.stm_control.as_ref().unwrap().reset);
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+        dev.output_pre_process().unwrap();
+        assert!(dev.rxpdo.stm_control.as_ref().unwrap().reset);
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        assert_eq!(buf[4] & 0x03, 0x03);
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        dev.output_pre_process().unwrap();
+        let ctrl = dev.rxpdo.stm_control.as_ref().unwrap();
+        assert!(!ctrl.reset);
+        assert!(ctrl.enable);
+        assert_eq!(dev.rxpdo.stm_velocity.as_ref().unwrap().velocity, -456);
+
+        buf.fill(0);
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        assert_eq!(buf[4] & 0x03, 0x01);
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+        dev.output_pre_process().unwrap();
+        assert!(dev.rxpdo.stm_control.as_ref().unwrap().reset);
     }
 }

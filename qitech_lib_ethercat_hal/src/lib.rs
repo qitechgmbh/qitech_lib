@@ -10,6 +10,7 @@ pub(crate) mod ethercrab_impl;
 pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
+pub mod op_recovery;
 pub mod pdo;
 pub mod sdo;
 pub mod shared_config;
@@ -17,6 +18,7 @@ pub mod shared_config;
 use al_diagnostics::{TransitionLog, TransitionReport};
 pub use error::{ChannelError, DeviceError, Error, EthercatErr, InterfaceError, PdoError};
 use ethercrab::PduStorage;
+pub use op_recovery::OpRecoveryConfig;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::Relaxed;
@@ -882,6 +884,12 @@ pub struct MasterConfiguration {
     /// frame slot) tolerated in OP. The next one stops the controller. Any other error, and
     /// the TX/RX thread stopping, stop it immediately.
     pub max_consecutive_tx_rx_failures: u32,
+    /// Global EtherCrab PDU timeout used for Init, PreOp, SDO, and EEPROM operations.
+    pub pdu_timeout: Duration,
+    /// Per-cycle deadline for cyclic `tx_rx_dc` exchanges in OP.
+    pub op_pdu_timeout: Duration,
+    /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
+    pub op_recovery: OpRecoveryConfig,
 }
 
 impl Default for MasterConfiguration {
@@ -894,6 +902,9 @@ impl Default for MasterConfiguration {
             wkc_mismatch_threshold: 5,
             op_ramp_grace_cycles: 10000,
             max_consecutive_tx_rx_failures: 5,
+            pdu_timeout: Duration::from_millis(300),
+            op_pdu_timeout: Duration::from_millis(10),
+            op_recovery: OpRecoveryConfig::default(),
         }
     }
 }
@@ -1026,4 +1037,21 @@ pub fn convert_module_to_meta_ethercat_device(
         initialized: true,
     };
     return device;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn master_configuration_default_timeouts_and_recovery() {
+        let cfg = MasterConfiguration::default();
+        assert_eq!(cfg.pdu_timeout, Duration::from_millis(300));
+        assert_eq!(cfg.op_pdu_timeout, Duration::from_millis(10));
+        assert_eq!(cfg.max_consecutive_tx_rx_failures, 5);
+        assert!(!cfg.op_recovery.enabled);
+        assert_eq!(cfg.op_recovery.max_attempts, 3);
+        assert_eq!(cfg.op_recovery.window, Duration::from_secs(60));
+        assert_eq!(cfg.op_recovery.allowed_identities, None);
+    }
 }
