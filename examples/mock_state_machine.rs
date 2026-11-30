@@ -26,8 +26,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     master.listen(&socket_path)?;
     println!("listening on {socket_path}");
     let el1002_address = master.add_subdevice(MetaSubdevice {
-        vendor: EL1002::IDENTITY.vendor,
-        product_id: EL1002::IDENTITY.product,
+        vendor: EL1002::identity().vendor,
+        product_id: EL1002::identity().product,
+        revision: EL1002::identity().revisions[0],
         end_tx: 1,
         ..Default::default()
     });
@@ -64,7 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         if let Some(inputs) = eth_control.get_inputs() {
             for subdevice in &subdevices {
-                if EL1002::IDENTITY.matches(subdevice) {
+                if EL1002::identity().matches(subdevice) {
                     el1002.input(BitSlice::<u8, Lsb0>::from_slice(
                         &inputs[subdevice.start_tx..subdevice.end_tx],
                     ))?;
@@ -85,7 +86,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Mirror the inputs onto the output terminal
         if let Some(outputs) = eth_control.write_outputs() {
             for subdevice in &subdevices {
-                if !EL1002::IDENTITY.matches(subdevice) {
+                if !EL1002::identity().matches(subdevice) {
                     outputs[subdevice.start_rx..subdevice.end_rx].fill(mirrored);
                 }
             }

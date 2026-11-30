@@ -1,4 +1,5 @@
 use super::{EthercatDeviceProcessing, NewEthercatDevice};
+use qitech_lib_ethercat_hal::device::{EthercatDeviceIdentity, IdentifiedDevice};
 use qitech_lib_ethercat_hal::io::digital_output::DigitalOutputDevice;
 use qitech_lib_ethercat_hal::pdo::{RxPdo, basic::BoolPdoObject};
 use qitech_lib_ethercat_hal_derive::{EthercatDevice, RxPdo};
@@ -71,6 +72,16 @@ impl Default for EL2634RxPdo {
             channel2: Some(BoolPdoObject::default()),
             channel3: Some(BoolPdoObject::default()),
             channel4: Some(BoolPdoObject::default()),
+        }
+    }
+}
+
+impl IdentifiedDevice for EL2634 {
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            vendor: 0x2,
+            product: 0x0A4A3052,
+            revisions: &[],
         }
     }
 }

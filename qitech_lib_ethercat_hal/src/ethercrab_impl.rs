@@ -1,8 +1,8 @@
 use crate::al_diagnostics::{SubDeviceAlStatus, fallback_addresses, read_al_statuses};
 use crate::sdo::{EthercatSdoBytes, SdoType};
 use crate::{
-    ChannelError, DcConfiguration, EthercatErr, EthercatMaster, MAX_SUBDEVICES, MetaSubdevice,
-    PDI_LEN, PDU_STORAGE, RtOptimizationConfig, TxRxResult, get_async_runtime,
+    ChannelError, DcConfiguration, EthercatErr, EthercatMaster, MAX_SUBDEVICES, MasterTxRxConfig,
+    MetaSubdevice, PDI_LEN, PDU_STORAGE, RtOptimizationConfig, TxRxResult, get_async_runtime,
     set_current_thread_rt_priority,
 };
 use ethercrab::std::ethercat_now;
@@ -12,6 +12,7 @@ use ethercrab::{
     SubDevice, SubDeviceGroup, SubDeviceRef, Timeouts,
 };
 use spin_sleep::SpinSleeper;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use ta::{Next, indicators::ExponentialMovingAverage};
 
@@ -43,9 +44,12 @@ enum Group {
 pub struct EtherCrabMaster {
     /// For the TX/RX thread
     rt_config: Option<RtOptimizationConfig>,
+    tx_rx_config: MasterTxRxConfig,
+    /// Set by `init`. Taken once it has stopped and the reason is reported.
+    tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     maindevice: Option<MainDevice<'static>>,
     group: Group,
-    /// Filled in `init`, the process image ranges in `into_pre_op_pdi`
+    /// Filled in `init`, the process image ranges (in bits) in `into_pre_op_pdi`
     subdevices: Vec<MetaSubdevice>,
     cycle_time: Duration,
     /// Integral part of the PI controller in OP
@@ -53,9 +57,11 @@ pub struct EtherCrabMaster {
 }
 
 impl EtherCrabMaster {
-    pub fn new(rt_config: Option<RtOptimizationConfig>) -> Self {
+    pub fn new(rt_config: Option<RtOptimizationConfig>, tx_rx_config: MasterTxRxConfig) -> Self {
         Self {
             rt_config,
+            tx_rx_config,
+            tx_rx_thread: None,
             maindevice: None,
             group: Group::None,
             subdevices: Vec::new(),
@@ -99,6 +105,22 @@ impl EtherCrabMaster {
             .ok_or(ChannelError::UnknownSubdevice(device_address))
     }
 
+    /// Why the TX/RX thread stopped, if it has. Joins it, so this returns the reason once.
+    fn take_tx_rx_thread_exit(&mut self) -> Option<String> {
+        if !self.tx_rx_thread.as_ref()?.is_finished() {
+            return None;
+        }
+        let reason = match self.tx_rx_thread.take()?.join() {
+            Ok(Ok(())) => "TX/RX task exited".to_string(),
+            Ok(Err(reason)) => reason,
+            Err(payload) => format!(
+                "TX/RX thread panicked: {}",
+                crate::controller::panic_message(payload.as_ref())
+            ),
+        };
+        Some(reason)
+    }
+
     /// How long to wait for the next cycle in OP. A PI controller moves the cycle so the frame
     /// goes out half a cycle after SYNC0.
     fn op_cycle_wait(&mut self, cycle_start: Instant, dc_system_time: u64) -> Duration {
@@ -122,12 +144,13 @@ impl EtherCrabMaster {
 fn start_tx_rx_thread(
     interface: String,
     opt: Option<RtOptimizationConfig>,
-) -> Result<MainDevice<'static>, EthercatErr> {
+    tx_rx_config: MasterTxRxConfig,
+) -> Result<(MainDevice<'static>, JoinHandle<Result<(), String>>), EthercatErr> {
     let (pdu_tx, pdu_rx, pdu) = PDU_STORAGE
         .try_split()
         .map_err(|()| EthercatErr::PduStorageInUse)?;
 
-    std::thread::Builder::new()
+    let tx_rx_thread = std::thread::Builder::new()
         .name("EthercatTxRxThread".to_owned())
         .spawn(move || {
             if let Some(opt) = opt {
@@ -145,22 +168,26 @@ fn start_tx_rx_thread(
                 }
             }
 
-            #[cfg(target_os = "linux")]
-            ethercrab::std::tx_rx_task_io_uring(&interface, pdu_tx, pdu_rx)
-                .expect("Failed to run TX/RX task (io_uring)");
-            #[cfg(not(target_os = "linux"))]
-            get_async_runtime().block_on(async {
-                match ethercrab::std::tx_rx_task(&interface, pdu_tx, pdu_rx) {
-                    Ok(task) => {
-                        task.await.expect("TX/RX task failed");
-                    }
-                    Err(e) => panic!("Failed to create TX/RX task: {e}"),
+            match tx_rx_config {
+                #[cfg(target_os = "linux")]
+                MasterTxRxConfig::TxRxIoUring => {
+                    ethercrab::std::tx_rx_task_io_uring(&interface, pdu_tx, pdu_rx)
+                        .map(|_| ())
+                        .map_err(|e| format!("TX/RX task (io_uring) failed: {e}"))
                 }
-            });
+                // smol::block_on drives the async-io reactor the socket is registered with
+                _ => smol::block_on(async {
+                    let task = ethercrab::std::tx_rx_task(&interface, pdu_tx, pdu_rx)
+                        .map_err(|e| format!("Failed to create TX/RX task: {e}"))?;
+                    task.await
+                        .map(|_| ())
+                        .map_err(|e| format!("TX/RX task failed: {e}"))
+                }),
+            }
         })
         .expect("failed to spawn the EtherCAT TX/RX thread");
 
-    Ok(MainDevice::new(
+    let maindevice = MainDevice::new(
         pdu,
         Timeouts {
             state_transition: Duration::from_millis(20000),
@@ -174,7 +201,8 @@ fn start_tx_rx_thread(
             retry_behaviour: RetryBehaviour::Count(0),
             dc_static_sync_iterations: 10_000,
         },
-    ))
+    );
+    Ok((maindevice, tx_rx_thread))
 }
 
 /// Exchanges frames until the DC system time difference of every subdevice is below
@@ -226,10 +254,13 @@ fn dc_static_sync(
 impl EthercatMaster for EtherCrabMaster {
     fn init(&mut self, interface: &str) -> Result<(), EthercatErr> {
         if self.maindevice.is_none() {
-            self.maindevice = Some(start_tx_rx_thread(
+            let (maindevice, tx_rx_thread) = start_tx_rx_thread(
                 interface.to_owned(),
                 self.rt_config.clone(),
-            )?);
+                self.tx_rx_config.clone(),
+            )?;
+            self.maindevice = Some(maindevice);
+            self.tx_rx_thread = Some(tx_rx_thread);
         }
         let maindevice = self.maindevice.as_ref().expect("set above");
         let group = get_async_runtime()
@@ -270,14 +301,14 @@ impl EthercatMaster for EtherCrabMaster {
         };
         let group = get_async_runtime().block_on(group.into_pre_op_pdi(maindevice))?;
 
-        // The inputs and outputs of all subdevices back to back
+        // The inputs and outputs of all subdevices back to back, as bit ranges
         let (mut tx_offset, mut rx_offset) = (0, 0);
         for (meta, subdevice) in self.subdevices.iter_mut().zip(group.iter(maindevice)) {
             let io = subdevice.io_raw();
             meta.start_tx = tx_offset;
-            meta.end_tx = tx_offset + io.inputs().len();
+            meta.end_tx = tx_offset + io.inputs().len() * 8;
             meta.start_rx = rx_offset;
-            meta.end_rx = rx_offset + io.outputs().len();
+            meta.end_rx = rx_offset + io.outputs().len() * 8;
             tx_offset = meta.end_tx;
             rx_offset = meta.end_rx;
         }
@@ -354,10 +385,20 @@ impl EthercatMaster for EtherCrabMaster {
         let rt = get_async_runtime();
         let cycle_start = Instant::now();
         let res = match &self.group {
-            Group::PreOpPdiDc(group) => rt.block_on(group.tx_rx_dc(maindevice))?,
-            Group::SafeOp(group) => rt.block_on(group.tx_rx_dc(maindevice))?,
-            Group::Op(group) => rt.block_on(group.tx_rx_dc(maindevice))?,
+            Group::PreOpPdiDc(group) => rt.block_on(group.tx_rx_dc(maindevice)),
+            Group::SafeOp(group) => rt.block_on(group.tx_rx_dc(maindevice)),
+            Group::Op(group) => rt.block_on(group.tx_rx_dc(maindevice)),
             _ => return Err(EthercatErr::WrongState("tx_rx")),
+        };
+        let res = match res {
+            Ok(res) => res,
+            // A dead TX/RX thread only shows up as timeouts or a lack of frame slots
+            Err(error) => {
+                return Err(match self.take_tx_rx_thread_exit() {
+                    Some(reason) => EthercatErr::TxRxThreadExited(reason),
+                    None => error.into(),
+                });
+            }
         };
         let next_cycle_wait = match self.group {
             Group::Op(_) => self.op_cycle_wait(cycle_start, res.extra.dc_system_time),
@@ -379,7 +420,8 @@ impl EthercatMaster for EtherCrabMaster {
             return;
         };
         for (meta, subdevice) in self.subdevices.iter().zip(group.iter(maindevice)) {
-            if let Some(inputs) = buffer.get_mut(meta.start_tx..meta.end_tx) {
+            // ethercrab gives every subdevice whole bytes
+            if let Some(inputs) = buffer.get_mut(meta.start_tx / 8..meta.end_tx / 8) {
                 inputs.copy_from_slice(subdevice.io_raw().inputs());
             }
         }
@@ -390,7 +432,7 @@ impl EthercatMaster for EtherCrabMaster {
             return;
         };
         for (meta, subdevice) in self.subdevices.iter().zip(group.iter(maindevice)) {
-            if let Some(outputs) = outputs.get(meta.start_rx..meta.end_rx) {
+            if let Some(outputs) = outputs.get(meta.start_rx / 8..meta.end_rx / 8) {
                 subdevice.outputs_raw_mut().copy_from_slice(outputs);
             }
         }

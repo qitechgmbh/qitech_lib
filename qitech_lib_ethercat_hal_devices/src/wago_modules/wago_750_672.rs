@@ -15,7 +15,7 @@ use crate::{
     },
     {
         DynamicEthercatDevice, EthercatDevice, EthercatDeviceProcessing, EthercatDynamicPDO,
-        NewEthercatDevice, SubDeviceProductTuple,
+        NewEthercatDevice,
     },
 };
 use qitech_lib_ethercat_hal::io::digital_input::DigitalInputDevice;
@@ -45,19 +45,16 @@ pub enum InitState {
     ResetQuit,
 }
 
-/*
-* Wago has two different kind of applications when it comes to
-* running the Stepper Controller.
-* - Positioning
-* - Frequency/Speed Control
-* !!!! IMPORTANT !!!!
-* It seems like this is only true for the 750 671.
-* The 750 672 has differnt commands inside of ControlByteC1
-* where w can choose the Speed control mode - just like that
-* we always want to use the latter one so the following
-* process images are for that usecase.
-*/
-
+/// Wago has two different kind of applications when it comes to
+/// running the Stepper Controller.
+/// - Positioning
+/// - Frequency/Speed Control
+/// !!!! IMPORTANT !!!!
+/// It seems like this is only true for the 750 671.
+/// The 750 672 has differnt commands inside of ControlByteC1
+/// where w can choose the Speed control mode - just like that
+/// we always want to use the latter one so the following
+/// process images are for that usecase.
 #[derive(Clone, Debug, Default)]
 pub struct Wago750_672RxPdo {
     pub control_byte: u8,  // C0
@@ -358,16 +355,13 @@ impl std::fmt::Debug for Wago750_672 {
     }
 }
 
-pub const WAGO_750_672_VENDOR_ID: u32 = 0x00000021;
-pub const WAGO_750_672_PRODUCT_ID: u32 = 108139752;
-pub const WAGO_750_672_MODULE_IDENT: SubDeviceProductTuple =
-    (WAGO_750_672_VENDOR_ID, WAGO_750_672_PRODUCT_ID);
-
 impl IdentifiedDevice for Wago750_672 {
-    const IDENTITY: EthercatDeviceIdentity = EthercatDeviceIdentity {
-        // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
-        vendor: WAGO_750_672_VENDOR_ID,
-        product: WAGO_750_672_PRODUCT_ID,
-        revisions: &[],
-    };
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
+            vendor: 0x00000021,
+            product: 108139752,
+            revisions: &[0],
+        }
+    }
 }

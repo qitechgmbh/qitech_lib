@@ -1,8 +1,8 @@
-use bitvec::slice::BitSlice;
+use bitvec::{order::Lsb0, view::BitView};
 use qitech_lib::ethercat_hal::{
     EtherCATState, init_ethercat, io::multi_timestamp::MultiTimestampEvent,
 };
-use qitech_lib_ethercat_hal::{io::multi_timestamp::MultiTimestampOutput};
+use qitech_lib_ethercat_hal::io::multi_timestamp::MultiTimestampOutput;
 use qitech_lib_ethercat_hal_devices::{
     ConfigurableDevice, EthercatDevice, EthercatDeviceProcessing, IdentifiedDevice,
     NewEthercatDevice, beckhoff_modules::el1259::EL1259,
@@ -34,16 +34,16 @@ fn main() {
         .expect("Failed to go into PreOp");
     println!("hello");
     for subdevice in eth_control.try_get_subdevices_vec_sync().unwrap() {
-        let res = EL1259::IDENTITY.matches(&subdevice);
+        let res = EL1259::identity().matches(&subdevice);
         if res {
-            let results = eth_control
+            eth_control
                 .write_configuration(
                     subdevice.device_address,
                     el1259.get_config(),
                     Duration::from_secs(4),
                 )
                 .expect("Failed to write configuration");
-            println!("{:?}",results);        
+
             eth_control
                 .enable_dc_sync0(subdevice.device_address)
                 .expect("Failed to enable DC Sync!");
@@ -64,11 +64,9 @@ fn main() {
         while eth_control.check_inputs_ready() == false {}
         if let Some(input) = eth_control.get_inputs() {
             for subdevice in &subdevices {
-                if EL1259::IDENTITY.matches(&subdevice) {
-                    let input = &input[subdevice.start_tx..subdevice.end_tx];
-                    el1259
-                        .input(BitSlice::from_slice(input))
-                        .expect("Failed to read input");
+                if EL1259::identity().matches(&subdevice) {
+                    let input = &input.view_bits::<Lsb0>()[subdevice.start_tx..subdevice.end_tx];
+                    el1259.input(input).expect("Failed to read input");
                     el1259
                         .input_post_process()
                         .expect("Failed to process input");
@@ -101,14 +99,13 @@ fn main() {
 
         if let Some(output) = eth_control.write_outputs() {
             for subdevice in &subdevices {
-                if EL1259::IDENTITY.matches(&subdevice) {
+                if EL1259::identity().matches(&subdevice) {
                     el1259
                         .output_pre_process()
                         .expect("Failed to prepare output");
-                    let output = &mut output[subdevice.start_rx..subdevice.end_rx];
-                    el1259
-                        .output(BitSlice::from_slice_mut(output))
-                        .expect("Failed to write output");
+                    let output =
+                        &mut output.view_bits_mut::<Lsb0>()[subdevice.start_rx..subdevice.end_rx];
+                    el1259.output(output).expect("Failed to write output");
                 }
             }
         }

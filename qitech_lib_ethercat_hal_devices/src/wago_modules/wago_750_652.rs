@@ -1,10 +1,9 @@
+use crate::{DynamicEthercatDevice, EthercatDevice, EthercatDynamicPDO};
 use crate::{EthercatDeviceIdentity, IdentifiedDevice};
+use crate::{EthercatDeviceProcessing, NewEthercatDevice};
 use bitvec::field::BitField;
 use qitech_lib_ethercat_hal::DeviceError;
 use qitech_lib_ethercat_hal::PdoError;
-
-use crate::{DynamicEthercatDevice, EthercatDevice, EthercatDynamicPDO, SubDeviceProductTuple};
-use crate::{EthercatDeviceProcessing, NewEthercatDevice};
 use qitech_lib_ethercat_hal::io::serial_interface::SerialInterfaceDevice;
 const WAGO750_652_MAX_BUF_LENGTH: usize = 48;
 
@@ -306,16 +305,13 @@ impl SerialInterfaceDevice for Wago750_652 {
     }
 }
 
-pub const WAGO_750_652_VENDOR_ID: u32 = 0x00000021;
-pub const WAGO_750_652_PRODUCT_ID: u32 = 106043250;
-pub const WAGO_750_652_MODULE_IDENT: SubDeviceProductTuple =
-    (WAGO_750_652_VENDOR_ID, WAGO_750_652_PRODUCT_ID);
-
 impl IdentifiedDevice for Wago750_652 {
-    const IDENTITY: EthercatDeviceIdentity = EthercatDeviceIdentity {
-        // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
-        vendor: WAGO_750_652_VENDOR_ID,
-        product: WAGO_750_652_PRODUCT_ID,
-        revisions: &[],
-    };
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
+            vendor: 0x00000021,
+            product: 106043250,
+            revisions: &[0],
+        }
+    }
 }

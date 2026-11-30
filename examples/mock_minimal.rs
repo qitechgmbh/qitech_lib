@@ -13,11 +13,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The mock assigns the address and process image offsets, from the subdevice it only takes
     // the identity and the PDO sizes (1 byte of inputs for the EL1002, 1 byte of outputs).
     let mut master = MockMaster::new();
-    
 
     let el1002_address = master.add_subdevice(MetaSubdevice {
-        vendor: EL1002::IDENTITY.vendor,
-        product_id: EL1002::IDENTITY.product,
+        vendor: EL1002::identity().vendor,
+        product_id: EL1002::identity().product,
+        revision: EL1002::identity().revisions[0],
         end_tx: 1,
         ..Default::default()
     });
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let mut mirrored = 0u8;
         for subdevice in &subdevices {
-            if EL1002::IDENTITY.matches(subdevice) {
+            if EL1002::identity().matches(subdevice) {
                 el1002.input(BitSlice::<u8, Lsb0>::from_slice(
                     &inputs[subdevice.start_tx..subdevice.end_tx],
                 ))?;

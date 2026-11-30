@@ -17,8 +17,8 @@ pub mod shared_config;
 
 use al_diagnostics::{TransitionLog, TransitionReport};
 pub use error::{ChannelError, DeviceError, Error, EthercatErr, InterfaceError, PdoError};
-pub use ethercrab_impl::EtherCrabMaster;
 use ethercrab::PduStorage;
+pub use ethercrab_impl::EtherCrabMaster;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::Relaxed;
@@ -26,16 +26,35 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 use triple_buffer::{Input, Output};
 // Re-exported so crates defining their own devices only need this crate: the derive macros, and
 // `bitvec`, whose types appear in `EthercatDevice` and in the derive output.
+use crate::device::Module;
 pub use bitvec;
 pub use qitech_lib_ethercat_hal_derive::{EthercatDevice, PdoObject, RxPdo, TxPdo};
 
-use crate::device::Module;
+#[derive(Debug, Clone)]
+pub enum OpCycleFailure {
+    /// `tx_rx` returned an error
+    TxRx(EthercatErr),
+    /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
+    TxRxThreadExited(String),
+}
+
+/// Sent to the client for every failed `tx_rx` in OP.
+#[derive(Debug, Clone)]
+pub struct OpCycleError {
+    /// Value of the cycle counter when the failure happened
+    pub cycle: u64,
+    pub failure: OpCycleFailure,
+    /// Failures in a row, including this one. Reset by the next successful cycle.
+    pub consecutive_failures: u32,
+    /// The controller stops after sending this error
+    pub fatal: bool,
+}
 
 // A global, lazily-initialized Runtime
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
@@ -49,8 +68,8 @@ fn get_async_runtime() -> &'static Runtime {
             .expect("Failed to create Tokio Runtime")
     })
 }
-
 pub const BECKHOFF_VENDOR_ID: u32 = 0x2;
+pub const WAGO_VENDOR_ID: u32 = 0x21;
 pub const ETHERCAT_TX_RX_SIZE: usize = 4096;
 pub const MAX_SUBDEVICES: usize = 32;
 pub const MAX_PDU_DATA: usize = PduStorage::element_size(512);
@@ -66,9 +85,8 @@ where
     cycle: Arc<AtomicU64>,
     cycle_time_us: Arc<AtomicU64>,
     subdevice_count: Arc<AtomicU64>, // maybe a Mailbox<Status> or smth like that makes more sense?
-    /// When OP was requested, and how many cycles have passed since without all subdevices in OP.
-    op_ramp_started: Instant,
-    op_ramp_cycles: u32,
+    /// Failed `tx_rx` cycles in a row in OP
+    consecutive_tx_rx_failures: u32,
     interface: Option<String>,
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     state: Arc<AtomicU8>,
@@ -83,6 +101,8 @@ where
     /// `ChangeState`/`Shutdown` the current arm cannot honour.
     diagnostic_channel: Receiver<DiagnosticRequest>,
     transition_log: TransitionLog,
+    /// Reports failed `tx_rx` cycles in OP to the application
+    op_error_tx: Sender<OpCycleError>,
     input_producer: P,
     output_consumer: C,
 }
@@ -108,20 +128,21 @@ where
         all_subdevices_operational: Arc<AtomicBool>,
         inputs_ready: Arc<AtomicBool>,
         transition_log: TransitionLog,
+        op_error_tx: Sender<OpCycleError>,
     ) -> Self {
         Self {
             cycle,
             cycle_time_us,
             interface,
             subdevice_count,
-            op_ramp_started: Instant::now(),
-            op_ramp_cycles: 0,
+            consecutive_tx_rx_failures: 0,
             subdevices,
             state,
             pending_state_change: None,
             rx_channel: rx,
             diagnostic_channel,
             transition_log,
+            op_error_tx,
             input_producer: input,
             output_consumer: output,
             current_config: config,
@@ -132,8 +153,6 @@ where
     }
 }
 
-
-
 /// The EtherCAT master the [`StateMachine`](crate::StateMachine) drives. Implement it to run the
 /// state machine on your own master; `qitech_lib_ethercat_hal` has one on ethercrab, and
 /// [`MockMaster`](crate::mock::MockMaster) needs no hardware.
@@ -143,50 +162,61 @@ where
 /// `request_into_op`, and from PreOp+PDI on `tx_rx` once per cycle. Subdevice requests (SDO,
 /// EEPROM, DC sync, oversampling) only come in PreOp, the diagnostics (`register_read`,
 /// `al_status_snapshot`) in every state.
-pub trait EthercatMaster : Send {
+pub trait EthercatMaster: Send {
     /// Init → PreOp: find the subdevices, which `get_subdevices` lists afterwards.
-    fn init(&mut self, interface : &str) -> Result<(), EthercatErr>;
-    
+    fn init(&mut self, interface: &str) -> Result<(), EthercatErr>;
+
     /// PreOp → PreOp with process data, cycling at `cycle_time` from here on.
     fn into_pre_op_pdi(&mut self, cycle_time: Duration) -> Result<(), EthercatErr>;
 
     /// Static DC sync, then SYNC0 as configured.
     fn configure_dc_sync(&mut self, config: &DcConfiguration) -> Result<(), EthercatErr>;
-    
+
     /// → SafeOp. Afterwards `get_subdevices` has the process image ranges.
     fn into_safe_op(&mut self) -> Result<(), EthercatErr>;
-    
+
     fn request_into_op(&mut self) -> Result<(), EthercatErr>;
-    
+
     /// One cycle: sends the outputs given to `write_outputs`, receives the inputs.
     fn tx_rx(&mut self) -> Result<TxRxResult, EthercatErr>;
 
     fn get_subdevices(&self) -> Vec<MetaSubdevice>;
-    
+
     /// Copies the inputs of all subdevices back to back into `buffer`, as received by `tx_rx`.
     fn read_inputs(&self, buffer: &mut [u8]);
-    
+
     /// Takes the outputs of all subdevices back to back, to be sent with the next `tx_rx`.
     fn write_outputs(&mut self, outputs: &[u8]);
     /// Technically an "expedited" write
-    fn sdo_write<T: sdo::EthercatSdoBytes>(&mut self, device_address: u16, index : u16, sub_index : u8,value : T) -> Result<(), ChannelError>;
+    fn sdo_write<T: sdo::EthercatSdoBytes>(
+        &mut self,
+        device_address: u16,
+        index: u16,
+        sub_index: u8,
+        value: T,
+    ) -> Result<(), ChannelError>;
     /// Technically an "expedited" read
-    fn sdo_read<T: sdo::EthercatSdoBytes>(&mut self, device_address: u16, index : u16, sub_index : u8) -> Result<T, ChannelError>;
-    
+    fn sdo_read<T: sdo::EthercatSdoBytes>(
+        &mut self,
+        device_address: u16,
+        index: u16,
+        sub_index: u8,
+    ) -> Result<T, ChannelError>;
+
     fn eeprom_read_u16(
         &mut self,
         device_address: u16,
         word_address: u16,
     ) -> Result<u16, ChannelError>;
-    
+
     fn eeprom_write_u16(
         &mut self,
         device_address: u16,
         word_address: u16,
         word: u16,
     ) -> Result<(), ChannelError>;
-    
-    fn enable_dc_sync0(&mut self, device_address: u16) -> Result<(), ChannelError>;    
+
+    fn enable_dc_sync0(&mut self, device_address: u16) -> Result<(), ChannelError>;
     fn enable_dc_sync01(
         &mut self,
         device_address: u16,
@@ -211,7 +241,6 @@ pub struct TxRxResult {
     pub next_cycle_wait: Duration,
     pub all_op: bool,
 }
-
 
 pub trait Consumer {
     fn read(&mut self) -> Option<&[u8]>;
@@ -334,6 +363,7 @@ where
     dc_sys_time: Arc<AtomicU64>,
     inputs_ready: Arc<AtomicBool>,
     transition_log: TransitionLog,
+    op_error_rx: Receiver<OpCycleError>,
 }
 
 impl<C, P> EtherCATAppHandle<C, P>
@@ -341,6 +371,11 @@ where
     C: Consumer,
     P: Producer,
 {
+    /// Next `tx_rx` failure reported by the controller in OP, if any. Doesn't block.
+    pub fn try_recv_op_error(&self) -> Option<OpCycleError> {
+        self.op_error_rx.try_recv().ok()
+    }
+
     pub fn check_all_op(&self) -> bool {
         self.all_op.load(Relaxed)
     }
@@ -455,6 +490,11 @@ where
 
     pub fn check_all_op(&self) -> bool {
         self.app_handle.check_all_op()
+    }
+
+    /// Next `tx_rx` failure reported by the controller in OP, if any. Doesn't block.
+    pub fn try_recv_op_error(&self) -> Option<OpCycleError> {
+        self.app_handle.try_recv_op_error()
     }
 
     pub fn get_subdevice_count(&self) -> u64 {
@@ -626,14 +666,19 @@ pub struct MetaSubdevice {
     pub product_id: u32,
     pub revision: u32,
     pub vendor: u32,
-    // Gives the offset at which the TxPdo starts
+    /// Bit offset at which the TxPdo starts (end is exclusive). Slice the input image via
+    /// `inputs.view_bits::<Lsb0>()[start_tx..end_tx]`, not the byte slice.
     pub start_tx: usize,
     pub end_tx: usize,
-    // Gives the offset at which the RxPdo starts
+    /// Bit offset at which the RxPdo starts (end is exclusive). Slice the output image via
+    /// `outputs.view_bits_mut::<Lsb0>()[start_rx..end_rx]`, not the byte slice.
     pub start_rx: usize,
     pub end_rx: usize,
-    // Device address first one would be 0x1000, so 4096
+    /// Device address first one would be 0x1000, so 4096
     pub device_address: u16,
+    /// `None` for subdevices that can be spoken to directly.
+    /// `Some(_)` for devices that are actually modules of another subdevice (e.g. WAGO Terminals).
+    pub module_index: Option<u16>,
     pub initialized: bool,
 }
 
@@ -681,6 +726,7 @@ impl Default for MetaSubdevice {
             start_rx: Default::default(),
             end_rx: Default::default(),
             device_address: Default::default(),
+            module_index: None,
             initialized: Default::default(),
         }
     }
@@ -854,13 +900,16 @@ pub fn set_current_thread_rt_priority(_priority: i32) {
     tracing::warn!("Real-time scheduling is not available on this platform");
 }
 
-// Currently ignored by controller, but should be used to select driver for txrx
-// XDP should in theory be most performant
-// While tx_rx_blocking is supported on most platforms
-// Which of these actually work depend on the controller.rs used (ethercrab supports xdp io_uring and the standard one)
+/// Which ethercrab TX/RX task the TX/RX thread runs.
+// XDP should in theory be most performant, ethercrab has it behind its `xdp` feature
 #[derive(Clone, Debug)]
 pub enum MasterTxRxConfig {
+    /// ethercrab's poll-based `tx_rx_task` on a non-blocking raw socket. Recovers from lost
+    /// frames, but a stale or duplicate reply ends it.
     TxRxBlocking,
+    /// ethercrab's `tx_rx_task_io_uring`, Linux only (falls back to `TxRxBlocking` elsewhere).
+    /// Fewer syscalls per frame, but it waits for a reply to every frame it sent, so one
+    /// unanswered frame stalls it for good.
     TxRxIoUring,
     //TX_RX_XDP
 }
@@ -918,6 +967,10 @@ pub struct MasterConfiguration {
     pub dc_config: DcConfiguration,
     pub wkc_mismatch_threshold: u32,
     pub op_ramp_grace_cycles: u32,
+    /// Consecutive transient `tx_rx` failures (timeouts, garbled or late replies, no free
+    /// frame slot) tolerated in OP. The next one stops the controller. Any other error, and
+    /// the TX/RX thread stopping, stop it immediately.
+    pub max_consecutive_tx_rx_failures: u32,
 }
 
 impl Default for MasterConfiguration {
@@ -929,6 +982,7 @@ impl Default for MasterConfiguration {
             realtime_optimizations: None,
             wkc_mismatch_threshold: 5,
             op_ramp_grace_cycles: 10000,
+            max_consecutive_tx_rx_failures: 5,
         }
     }
 }
@@ -940,7 +994,15 @@ pub fn init_ethercat(
     let rt_config = config
         .as_ref()
         .and_then(|config| config.realtime_optimizations.clone());
-    init_ethercat_with(EtherCrabMaster::new(rt_config), interface_name, config)
+    let tx_rx_config = config
+        .as_ref()
+        .map(|config| config.tx_rx_config.clone())
+        .unwrap_or(MasterConfiguration::default().tx_rx_config);
+    init_ethercat_with(
+        EtherCrabMaster::new(rt_config, tx_rx_config),
+        interface_name,
+        config,
+    )
 }
 
 /// Like [`init_ethercat`], but the state machine drives `master`, e.g. a
@@ -953,6 +1015,7 @@ pub fn init_ethercat_with<M: EthercatMaster + Send + 'static>(
     use std::sync::atomic::AtomicU8;
     let (tx, rx) = mpsc::channel();
     let (diagnostic_tx, diagnostic_rx) = mpsc::channel();
+    let (op_error_tx, op_error_rx) = mpsc::channel();
     let transition_log = TransitionLog::new();
     let mailbox = Arc::new(Mailbox {
         data: [0u8; ETHERCAT_TX_RX_SIZE].into(),
@@ -993,6 +1056,7 @@ pub fn init_ethercat_with<M: EthercatMaster + Send + 'static>(
             all_op.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
+            op_error_tx.clone(),
         ),
         None => EtherCATController::new(
             TripleBufProducer {
@@ -1012,6 +1076,7 @@ pub fn init_ethercat_with<M: EthercatMaster + Send + 'static>(
             all_op.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
+            op_error_tx.clone(),
         ),
     };
 
@@ -1028,6 +1093,7 @@ pub fn init_ethercat_with<M: EthercatMaster + Send + 'static>(
         dc_sys_time,
         inputs_ready,
         transition_log,
+        op_error_rx,
     };
 
     let channel: EtherCATThreadChannel = EtherCATThreadChannel(tx, diagnostic_tx);
@@ -1043,26 +1109,31 @@ pub fn init_ethercat_with<M: EthercatMaster + Send + 'static>(
 }
 
 /// Expects coupler_start_tx and rx in bits!
-pub fn convert_module_to_meta_ethercat_device(module : &Module, coupler_start_tx : usize, coupler_start_rx : usize) -> MetaSubdevice  {
-    let mut name : [u8;128] = [0u8;128];
-    let b = module.name.clone().into_bytes();    
+pub fn convert_module_to_meta_ethercat_device(
+    module: &Module,
+    coupler_start_tx: usize,
+    coupler_start_rx: usize,
+) -> MetaSubdevice {
+    let mut name: [u8; 128] = [0u8; 128];
+    let b = module.name.clone().into_bytes();
     name[..b.len()].copy_from_slice(b.as_slice());
-    
-    let start_tx = coupler_start_tx + module.tx_offset; 
+
+    let start_tx = coupler_start_tx + module.tx_offset;
     let end_tx = coupler_start_tx + module.tx_offset + module.tx_size;
     let start_rx = coupler_start_rx + module.rx_offset;
     let end_rx = coupler_start_rx + module.rx_offset + module.rx_size;
-
-    MetaSubdevice { 
-        name, 
+    let device = MetaSubdevice {
+        name,
         product_id: module.product_id,
-        revision: 0x00, 
-        vendor: module.vendor_id, 
-        start_tx: start_tx / 8,
-        end_tx: end_tx / 8,
-        start_rx: start_rx / 8,
-        end_rx: end_rx / 8, 
-        device_address: module.slot, 
-        initialized: true 
-    }
+        revision: 0x00,
+        vendor: module.vendor_id,
+        start_tx: start_tx,
+        end_tx: end_tx,
+        start_rx: start_rx,
+        end_rx: end_rx,
+        device_address: module.belongs_to_addr,
+        module_index: Some(module.slot),
+        initialized: true,
+    };
+    return device;
 }

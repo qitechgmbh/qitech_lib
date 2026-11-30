@@ -2,12 +2,12 @@ use crate::{EthercatDeviceIdentity, IdentifiedDevice};
 use bitvec::field::BitField;
 use bitvec::order::Lsb0;
 use bitvec::slice::BitSlice;
-use qitech_lib_ethercat_hal::PdoError;
+use qitech_lib_ethercat_hal::{DeviceError, PdoError};
 use qitech_lib_ethercat_hal_derive::PdoObject;
 
 use crate::{
     DynamicEthercatDevice, EthercatDevice, EthercatDeviceProcessing, EthercatDynamicPDO,
-    NewEthercatDevice, SubDeviceProductTuple,
+    NewEthercatDevice,
 };
 use qitech_lib_ethercat_hal::io::analog_input::AnalogCurrentInputDevice;
 use qitech_lib_ethercat_hal::pdo::TxPdoObject;
@@ -55,16 +55,29 @@ impl AnalogCurrentInputDevice for Wago750_455 {
         ElectricCurrent::new::<milliampere>(20.0)
     }
 
-    fn get_current_relative(&self, port: usize) -> Option<f64> {
+    fn get_current_relative(&self, port: usize) -> Result<f64, DeviceError> {
         let input = match port {
             0 => &self.tx_pdo.ai1,
             1 => &self.tx_pdo.ai2,
             2 => &self.tx_pdo.ai3,
             3 => &self.tx_pdo.ai4,
-            _ => panic!("Port index out of range [0, 3]!"),
+            _ => {
+                return Err(DeviceError::InvalidPort {
+                    device: "Wago750_455",
+                    port,
+                });
+            }
         };
 
-        if input.error { None } else { Some(input.value) }
+        if input.error {
+            return Err(DeviceError::ChannelFault {
+                device: "Wago750_455",
+                channel: port,
+                fault: "Wiring error or current outside of valid range",
+            });
+        }
+
+        Ok(input.value)
     }
 
     fn get_port_count(&self) -> usize {
@@ -165,16 +178,13 @@ impl std::fmt::Debug for Wago750_455 {
     }
 }
 
-pub const WAGO_750_455_VENDOR_ID: u32 = 0x00000021;
-pub const WAGO_750_455_PRODUCT_ID: u32 = 0x045541b3;
-pub const WAGO_750_455_MODULE_IDENT: SubDeviceProductTuple =
-    (WAGO_750_455_VENDOR_ID, WAGO_750_455_PRODUCT_ID);
-
 impl IdentifiedDevice for Wago750_455 {
-    const IDENTITY: EthercatDeviceIdentity = EthercatDeviceIdentity {
-        // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
-        vendor: WAGO_750_455_VENDOR_ID,
-        product: WAGO_750_455_PRODUCT_ID,
-        revisions: &[],
-    };
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
+            vendor: 0x00000021,
+            product: 0x045541b3,
+            revisions: &[0],
+        }
+    }
 }

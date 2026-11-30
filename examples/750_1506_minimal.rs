@@ -1,13 +1,11 @@
-use bitvec::{order::Lsb0, slice::BitSlice};
+use bitvec::{order::Lsb0, view::BitView};
 use qitech_lib_ethercat_hal::{
-    EtherCATState, convert_module_to_meta_ethercat_device, init_ethercat, io::digital_output::DigitalOutputDevice,
+    EtherCATState, convert_module_to_meta_ethercat_device, init_ethercat,
+    io::digital_output::DigitalOutputDevice,
 };
 use qitech_lib_ethercat_hal_devices::{
     EthercatDevice, IdentifiedDevice, NewEthercatDevice,
-    wago_modules::{
-        wago_750_354::Wago750_354,
-        wago_750_1506::{WAGO_750_1506_PRODUCT_ID, Wago750_1506},
-    },
+    wago_modules::{wago_750_354::Wago750_354, wago_750_1506::Wago750_1506},
 };
 use std::{env, time::Duration};
 const STATE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -27,7 +25,7 @@ fn main() {
     // Find the Wago 750-354 coupler subdevice
     let coupler_subdev = subdevices
         .iter()
-        .find(|s| Wago750_354::IDENTITY.matches(s))
+        .find(|s| Wago750_354::identity().matches(s))
         .expect("No Wago 750-354 coupler found on the bus");
 
     // Devices connected to 750-354 are not actual ethercat terminals and are commonly called "modules"
@@ -46,7 +44,7 @@ fn main() {
     let (coupler_start_tx, coupler_start_rx) = {
         let coupler_subdev = subdevices
             .iter()
-            .find(|s| Wago750_354::IDENTITY.matches(s))
+            .find(|s| Wago750_354::identity().matches(s))
             .expect("No Wago 750-354 coupler found on the bus");
         (coupler_subdev.start_tx, coupler_subdev.start_rx)
     };
@@ -61,18 +59,20 @@ fn main() {
 
     let wago750_1506_sdev = subdevices
         .iter()
-        .find(|s| WAGO_750_1506_PRODUCT_ID == s.product_id)
+        .find(|s| Wago750_1506::identity().matches(s))
         .expect("No WAGO_750_1506 found on the bus");
 
     let mut wago750_1506 = Wago750_1506::new();
     loop {
         if let Some(outputs) = eth_control.write_outputs() {
-            let subdevice_inputs =
-                &mut outputs[wago750_1506_sdev.start_rx..wago750_1506_sdev.end_rx];
+            // start_rx/end_rx are bit offsets, so slice the bit view of the process image
+            let bit_buffer = outputs.view_bits_mut::<Lsb0>();
+            let subdevice_bits =
+                &mut bit_buffer[wago750_1506_sdev.start_rx..wago750_1506_sdev.end_rx];
             wago750_1506.set_output(0, true);
             wago750_1506
-                .output(BitSlice::<u8, Lsb0>::from_slice_mut(subdevice_inputs))
-                .expect("Failed to read Tx PDO");
+                .output(subdevice_bits)
+                .expect("Failed to write Rx PDO");
         }
         eth_control.send_outputs();
     }

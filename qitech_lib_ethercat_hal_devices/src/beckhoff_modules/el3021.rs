@@ -1,19 +1,17 @@
 use super::EthercatDeviceProcessing;
 use super::{EthercatDeviceIdentity, IdentifiedDevice, NewEthercatDevice};
 use qitech_lib_ethercat_hal::DeviceError;
-use qitech_lib_ethercat_hal::EtherCATThreadChannel;
-use qitech_lib_ethercat_hal::io::analog_input::physical::AnalogInputRange;
-use qitech_lib_ethercat_hal::io::analog_input::{AnalogInputDevice, AnalogInputInput};
+use qitech_lib_ethercat_hal::device::{ConfigurableDevice, Configuration};
+use qitech_lib_ethercat_hal::io::analog_input::AnalogCurrentInputDevice;
 use qitech_lib_ethercat_hal::pdo::RxPdo;
 use qitech_lib_ethercat_hal::pdo::TxPdo;
+use qitech_lib_ethercat_hal::sdo::SdoRequest;
 use qitech_lib_ethercat_hal::{
-    coe::{ConfigurableDevice, Configuration},
-    helpers::signing_converter_u16::U16SigningConverter,
     pdo::{
         PredefinedPdoAssignment,
         analog_input::{AiCompact, AiStandard},
     },
-    shared_config::el30xx::{EL30XXChannelConfiguration, EL30XXPresentation},
+    shared_config::el30xx::EL30XXChannelConfiguration,
 };
 use qitech_lib_ethercat_hal_derive::{EthercatDevice, RxPdo, TxPdo};
 use qitech_lib_units::electric_current::milliampere;
@@ -41,12 +39,6 @@ impl std::fmt::Debug for EL3021 {
     }
 }
 
-impl Default for EL3021PredefinedPdoAssignment {
-    fn default() -> Self {
-        Self::Standard
-    }
-}
-
 impl Default for EL3021Configuration {
     fn default() -> Self {
         Self {
@@ -58,79 +50,95 @@ impl Default for EL3021Configuration {
 
 impl NewEthercatDevice for EL3021 {
     fn new() -> Self {
-        let configuration = EL3021Configuration::default(); // Initialize first
+        let configuration = EL3021Configuration::default();
         Self {
-            configuration: configuration.clone(),
-            txpdo: configuration.pdo_assignment.txpdo_assignment(),
-            rxpdo: configuration.pdo_assignment.rxpdo_assignment(),
+            txpdo: configuration.txpdo_assignment(),
+            rxpdo: configuration.rxpdo_assignment(),
+            configuration,
         }
     }
 }
 
-impl AnalogInputDevice for EL3021 {
-    fn get_input(&self, port: usize) -> Result<AnalogInputInput, DeviceError> {
-        let raw_value = match port {
-            0 => match &self.txpdo {
-                EL3021TxPdo {
-                    ai_standard_channel1: Some(ai_standard),
-                    ..
-                } => ai_standard.value,
-                EL3021TxPdo {
-                    ai_compact_channel1: Some(ai_compact),
-                    ..
-                } => ai_compact.value,
-                _ => panic!("EL3001 only has one port"),
-            },
-            _ => {
-                return Err(DeviceError::InvalidPort {
-                    device: "EL3021",
-                    port,
-                });
-            }
-        };
-        let channel_config = &self.configuration.channel1;
-        let raw_value = U16SigningConverter::load_raw(raw_value);
-        let value: i16 = match channel_config.presentation {
-            EL30XXPresentation::Unsigned => raw_value.as_unsigned() as i16,
-            EL30XXPresentation::Signed => raw_value.as_signed(),
-            EL30XXPresentation::SignedMagnitude => raw_value.as_signed_magnitude(),
-        };
-        let normalized = f32::from(value) / f32::from(i16::MAX);
-        Ok(AnalogInputInput {
-            normalized,
-            wiring_error: false,
-        })
+impl AnalogCurrentInputDevice for EL3021 {
+    fn get_minimum_current(&self) -> ElectricCurrent {
+        ElectricCurrent::new::<milliampere>(4.0)
+    }
+
+    fn get_maximum_current(&self) -> ElectricCurrent {
+        ElectricCurrent::new::<milliampere>(20.0)
     }
 
     fn get_port_count(&self) -> usize {
         1
     }
 
-    fn analog_input_range(&self) -> AnalogInputRange {
-        AnalogInputRange::Current {
-            min: ElectricCurrent::new::<milliampere>(4.0),
-            max: ElectricCurrent::new::<milliampere>(20.0),
-            min_raw: 0,
-            max_raw: i16::MAX,
+    fn get_current_relative(&self, port: usize) -> Result<f64, DeviceError> {
+        if port != 0 {
+            return Err(DeviceError::InvalidPort {
+                device: "EL3021",
+                port,
+            });
         }
+
+        let raw = match &self.txpdo {
+            EL3021TxPdo {
+                ai_standard_channel1: Some(ai_standard),
+                ..
+            } => {
+                if ai_standard.undervoltage {
+                    return Err(DeviceError::ChannelFault {
+                        device: "EL3021",
+                        channel: port,
+                        fault: "Undervoltage",
+                    });
+                }
+
+                if ai_standard.overvoltage {
+                    return Err(DeviceError::ChannelFault {
+                        device: "EL3021",
+                        channel: port,
+                        fault: "Overvoltage",
+                    });
+                }
+
+                if ai_standard.error {
+                    return Err(DeviceError::ChannelFault {
+                        device: "EL3021",
+                        channel: port,
+                        fault: "Wiring error",
+                    });
+                }
+
+                ai_standard.value
+            }
+            EL3021TxPdo {
+                ai_compact_channel1: Some(ai_compact),
+                ..
+            } => ai_compact.value,
+            _ => {
+                return Err(DeviceError::InvalidState {
+                    device: "EL3021",
+                    reason: "No input channel configured",
+                });
+            }
+        };
+
+        let presentation = self.configuration.channel1.presentation;
+        Ok(presentation.raw_to_relative(raw))
     }
 }
 
-impl ConfigurableDevice<EL3021Configuration> for EL3021 {
-    fn write_config(
-        &mut self,
-        ecat_channel: EtherCATThreadChannel,
-        device_address: u16,
-        config: &EL3021Configuration,
-    ) -> Result<(), qitech_lib_ethercat_hal::Error> {
-        config.write_config(ecat_channel.clone(), device_address)?;
-        self.configuration = config.clone();
-        self.txpdo = config.pdo_assignment.txpdo_assignment();
-        Ok(())
+impl ConfigurableDevice for EL3021 {
+    type Config = EL3021Configuration;
+
+    fn set_config(&mut self, config: EL3021Configuration) {
+        self.txpdo = config.txpdo_assignment();
+        self.rxpdo = config.rxpdo_assignment();
+        self.configuration = config;
     }
 
-    fn get_config(&self) -> EL3021Configuration {
-        self.configuration.clone()
+    fn get_config(&self) -> &EL3021Configuration {
+        &self.configuration
     }
 }
 
@@ -151,26 +159,29 @@ pub struct EL3021TxPdo {
 pub struct EL3021RxPdo {}
 
 impl Configuration for EL3021Configuration {
-    fn write_config(
+    type TxPdo = EL3021TxPdo;
+    type RxPdo = EL3021RxPdo;
+
+    fn txpdo_assignment(&self) -> EL3021TxPdo {
+        self.pdo_assignment.txpdo_assignment()
+    }
+
+    fn rxpdo_assignment(&self) -> EL3021RxPdo {
+        self.pdo_assignment.rxpdo_assignment()
+    }
+
+    fn get_config_coe_writes(
         &self,
-        ecat_channel: EtherCATThreadChannel,
         device_address: u16,
-    ) -> Result<(), qitech_lib_ethercat_hal::Error> {
-        // Write configuration for Channel 1
-        self.channel1
-            .write_channel_config(ecat_channel.clone(), device_address, 0x8000)?;
-        self.pdo_assignment
-            .txpdo_assignment()
-            .write_config(ecat_channel.clone(), device_address)?;
-        self.pdo_assignment
-            .rxpdo_assignment()
-            .write_config(ecat_channel, device_address)?;
-        Ok(())
+    ) -> Result<Vec<SdoRequest>, qitech_lib_ethercat_hal::Error> {
+        // Channel 1
+        Ok(self.channel1.get_channel_coe_writes(device_address, 0x8000))
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub enum EL3021PredefinedPdoAssignment {
+    #[default]
     Standard,
     Compact,
 }
@@ -198,9 +209,11 @@ impl PredefinedPdoAssignment<EL3021TxPdo, EL3021RxPdo> for EL3021PredefinedPdoAs
 }
 
 impl IdentifiedDevice for EL3021 {
-    const IDENTITY: EthercatDeviceIdentity = EthercatDeviceIdentity {
-        vendor: 2,
-        product: 197996626,
-        revisions: &[1310720],
-    };
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            vendor: 2,
+            product: 197996626,
+            revisions: &[1310720],
+        }
+    }
 }

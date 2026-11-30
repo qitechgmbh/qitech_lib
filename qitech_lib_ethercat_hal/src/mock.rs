@@ -317,7 +317,7 @@ impl EthercatMaster for MockMaster {
     fn tx_rx(&mut self) -> Result<TxRxResult, EthercatErr> {
         #[cfg(unix)]
         self.poll_socket();
-        
+
         self.inputs.copy_from_slice(&self.subdevice_inputs);
         self.subdevice_outputs.copy_from_slice(&self.outputs);
         self.dc_system_time += self.cycle_time.as_nanos() as u64;

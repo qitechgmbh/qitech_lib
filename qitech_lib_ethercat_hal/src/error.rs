@@ -198,6 +198,16 @@ pub enum EthercatErr {
     PduStorageInUse,
     #[error(transparent)]
     Ethercrab(#[from] ethercrab::error::Error),
+    /// `tx_rx` failed in OP with a non-retryable error, or more than
+    /// `max_consecutive_tx_rx_failures` times in a row.
+    #[error("tx_rx failed in OP ({consecutive_failures} consecutive failures): {error}")]
+    TxRxFailed {
+        error: Box<EthercatErr>,
+        consecutive_failures: u32,
+    },
+    /// The TX/RX thread stopped, so no frame goes out again.
+    #[error("TX/RX thread stopped: {0}")]
+    TxRxThreadExited(String),
 }
 
 /// Any error of this crate.

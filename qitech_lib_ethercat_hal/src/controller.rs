@@ -15,6 +15,7 @@ use crate::{
     ChannelRequests, ChannelResponse, DiagnosticRequest, DiagnosticResponse, EtherCATState,
     sdo::SdoType, send_response,
 };
+use crate::{OpCycleError, OpCycleFailure};
 
 use std::any::Any;
 use std::fmt;
@@ -72,6 +73,29 @@ where
             request.sdo_index.sub_index as u8,
             i32::from_le_bytes(request.data),
         ),
+    }
+}
+
+/// Whether a failed `tx_rx` may succeed on the next cycle. Errors `tx_rx` can't return
+/// (state transitions, SDO, EEPROM, WKC) are fatal so they don't go unnoticed if that changes.
+fn is_retryable(error: &EthercatErr) -> bool {
+    use ethercrab::error::{Error, PduError};
+    let EthercatErr::Ethercrab(error) = error else {
+        // Includes TxRxThreadExited: retrying can't bring the thread back
+        return false;
+    };
+    match error {
+        // Lost, late or garbled reply
+        Error::Timeout(_) | Error::Wire(_) => true,
+        Error::Pdu(PduError::Decode | PduError::InvalidIndex(_) | PduError::Validation(_)) => true,
+        // No free frame slot. Either briefly, or because the TX/RX thread stopped, which
+        // EtherCrabMaster::tx_rx reports as TxRxThreadExited instead.
+        Error::Pdu(PduError::InvalidFrameState | PduError::SwapState) => true,
+        // The PDI doesn't fit a frame, which recurs every cycle
+        Error::Pdu(PduError::TooLong | PduError::CreateFrame | PduError::Ethernet) => false,
+        // SendFrame, ReceiveFrame and PartialSend end the TX/RX task instead of reaching
+        // tx_rx, so they show up as the TX/RX thread exiting
+        _ => false,
     }
 }
 
@@ -222,7 +246,7 @@ where
 }
 
 /// The message passed to `panic!`, if it was a string.
-fn panic_message(payload: &(dyn Any + Send)) -> String {
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(message) = payload.downcast_ref::<&str>() {
         message.to_string()
     } else if let Some(message) = payload.downcast_ref::<String>() {
@@ -374,8 +398,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         self.transition(EtherCATTransition::SafeOpToOpRequest, master, |m| {
             m.request_into_op()
         })?;
-        self.op_ramp_started = Instant::now();
-        self.op_ramp_cycles = 0;
+        self.consecutive_tx_rx_failures = 0;
         self.state.store(EtherCATState::Op.into(), Relaxed);
         Ok(res.next_cycle_wait)
     }
@@ -392,26 +415,18 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             }
         }
 
-        let res = self.guard(EtherCATTransition::TxRx(EtherCATState::Op), master, |m| {
-            m.tx_rx()
-        })?;
+        let cycle_start = Instant::now();
+        let res = match master.tx_rx() {
+            Ok(res) => {
+                self.consecutive_tx_rx_failures = 0;
+                res
+            }
+            Err(error) => return self.handle_op_tx_rx_failure(master, cycle_start, error),
+        };
         self.dc_system_time_ns.store(res.dc_system_time, Relaxed);
 
         if !all_op {
             if !res.all_op {
-                self.op_ramp_cycles += 1;
-                if self.op_ramp_cycles >= self.current_config.op_ramp_grace_cycles {
-                    let message = format!(
-                        "not all subdevices reached OP within {} cycles",
-                        self.op_ramp_cycles
-                    );
-                    self.record(
-                        EtherCATTransition::OpRamp,
-                        master,
-                        self.op_ramp_started,
-                        Err::<(), _>(message),
-                    )?;
-                }
                 return Ok(res.next_cycle_wait);
             }
 
@@ -434,6 +449,57 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         self.inputs_ready.store(true, Relaxed);
         self.cycle.fetch_add(1, Relaxed);
         Ok(res.next_cycle_wait)
+    }
+
+    /// Report a failed `tx_rx` in OP to the client. Transient failures skip the cycle, keeping
+    /// the cycle period; anything else, or too many in a row, stops the state machine.
+    fn handle_op_tx_rx_failure<M: EthercatMaster>(
+        &mut self,
+        master: &mut M,
+        cycle_start: Instant,
+        error: EthercatErr,
+    ) -> Result<Duration, EthercatErr> {
+        self.consecutive_tx_rx_failures += 1;
+        let consecutive_failures = self.consecutive_tx_rx_failures;
+        let fatal = !is_retryable(&error)
+            || consecutive_failures > self.current_config.max_consecutive_tx_rx_failures;
+        let failure = match &error {
+            EthercatErr::TxRxThreadExited(reason) => {
+                OpCycleFailure::TxRxThreadExited(reason.clone())
+            }
+            other => OpCycleFailure::TxRx(other.clone()),
+        };
+        // The client may have dropped its handle, which is no reason to stop
+        let _ = self.op_error_tx.send(OpCycleError {
+            cycle: self.cycle.load(Relaxed),
+            failure,
+            consecutive_failures,
+            fatal,
+        });
+
+        if fatal {
+            // Keep the failure in the transition log, like every other one
+            let _ = self.record(
+                EtherCATTransition::TxRx(EtherCATState::Op),
+                master,
+                cycle_start,
+                Err::<(), _>(error.clone()),
+            );
+            if let EthercatErr::TxRxThreadExited(_) = error {
+                return Err(error);
+            }
+            return Err(EthercatErr::TxRxFailed {
+                error: Box::new(error),
+                consecutive_failures,
+            });
+        }
+
+        // No fresh inputs and no DC time this cycle, so skip the exchange and keep the
+        // previous cycle period.
+        self.inputs_ready.store(false, Relaxed);
+        self.cycle.fetch_add(1, Relaxed);
+        let cycle_time = Duration::from_micros(self.current_config.target_cycle_time_us as u64);
+        Ok(cycle_time.saturating_sub(cycle_start.elapsed()))
     }
 
     /// Copies the master's subdevices into the list the client reads.

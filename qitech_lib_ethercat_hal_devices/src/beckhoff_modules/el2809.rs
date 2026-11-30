@@ -1,4 +1,5 @@
 use super::{EthercatDeviceProcessing, NewEthercatDevice};
+use qitech_lib_ethercat_hal::device::{EthercatDeviceIdentity, IdentifiedDevice};
 use qitech_lib_ethercat_hal::io::digital_output::DigitalOutputDevice;
 use qitech_lib_ethercat_hal::pdo::{RxPdo, basic::BoolPdoObject};
 use qitech_lib_ethercat_hal_derive::{EthercatDevice, RxPdo};
@@ -131,6 +132,16 @@ impl Default for EL2809RxPdo {
             channel14: Some(BoolPdoObject::default()),
             channel15: Some(BoolPdoObject::default()),
             channel16: Some(BoolPdoObject::default()),
+        }
+    }
+}
+
+impl IdentifiedDevice for EL2809 {
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            vendor: 0x2,
+            product: 0x0AF93052,
+            revisions: &[],
         }
     }
 }

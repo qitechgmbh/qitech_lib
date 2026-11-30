@@ -14,16 +14,16 @@ pub struct Module {
     pub name: String,
     pub slot: u16,
     pub belongs_to_addr: u16,
-    
+
     pub has_tx: bool,
     pub has_rx: bool,
-    
+
     pub vendor_id: u32,
     pub product_id: u32,
-    
+
     pub tx_offset: usize,
     pub tx_size: usize,
-    
+
     pub rx_offset: usize,
     pub rx_size: usize,
 }
@@ -105,7 +105,8 @@ pub trait ConfigurableDevice {
 /// provides interface to read and write the PDO data
 pub trait EthercatDevice
 where
-    Self: NewEthercatDevice + EthercatDeviceProcessing + IdentifiedDevice + Any + Send + Sync + Debug,
+    Self:
+        NewEthercatDevice + EthercatDeviceProcessing + IdentifiedDevice + Any + Send + Sync + Debug,
 {
     /// Input data from the last cycle
     /// `ts` is the timestamp when the input data was sent by the device
@@ -177,18 +178,19 @@ pub struct EthercatDeviceIdentity {
 }
 
 impl EthercatDeviceIdentity {
+    // DO note that this is a "naive way" to identify devices
     pub fn matches(&self, subdevice: &MetaSubdevice) -> bool {
         subdevice.vendor == self.vendor
             && subdevice.product_id == self.product
-           // && self.revisions.contains(&subdevice.revision)
+            && self.revisions.contains(&subdevice.revision)
     }
 }
 
 /// A driver for one kind of subdevice. Find a subdevice for it with
-/// `EL2004::IDENTITY.matches(&subdevice)`.
+/// `EL2004::identity().matches(&subdevice)`.
 pub trait IdentifiedDevice {
-    const IDENTITY: EthercatDeviceIdentity;
+    /// The identity a subdevice *must* have for it to work with this instance.
+    fn identity() -> EthercatDeviceIdentity
+    where
+        Self: Sized;
 }
-
-// vendor id at 0, and prod id at 1
-pub type SubDeviceProductTuple = (u32, u32);
