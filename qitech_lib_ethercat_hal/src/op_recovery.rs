@@ -23,6 +23,9 @@ pub struct OpRecoveryConfig {
     pub window: Duration,
     pub step_interval: Duration,
     pub op_confirm_timeout: Duration,
+    /// Number of consecutive error-free cyclic `tx_rx_dc` exchanges required before sending
+    /// `FPRD`/`FPWR` recovery frames, debouncing contact bounce and letting DC Sync0 re-lock.
+    pub stable_cycles_before_recovery: u32,
     /// Optional `(vendor_id, product_id)` allowlist. `None` allows any subdevice.
     pub allowed_identities: Option<&'static [(u32, u32)]>,
 }
@@ -31,10 +34,11 @@ impl Default for OpRecoveryConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            max_attempts: 3,
+            max_attempts: 5,
             window: Duration::from_secs(60),
             step_interval: Duration::from_millis(50),
             op_confirm_timeout: Duration::from_millis(500),
+            stable_cycles_before_recovery: 50,
             allowed_identities: None,
         }
     }
@@ -409,8 +413,18 @@ mod tests {
             window: Duration::from_secs(60),
             step_interval: Duration::from_millis(50),
             op_confirm_timeout: Duration::from_millis(500),
+            stable_cycles_before_recovery: 50,
             allowed_identities: Some(&[EL7031_ID, (0x2, 0x1b81_3052)]),
         })
+    }
+
+    #[test]
+    fn default_config_matches_expected_limits() {
+        let cfg = OpRecoveryConfig::default();
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.max_attempts, 5);
+        assert_eq!(cfg.stable_cycles_before_recovery, 50);
+        assert_eq!(cfg.window, Duration::from_secs(60));
     }
 
     #[test]

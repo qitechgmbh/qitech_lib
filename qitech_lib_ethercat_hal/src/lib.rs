@@ -1050,7 +1050,8 @@ mod tests {
         assert_eq!(cfg.op_pdu_timeout, Duration::from_millis(10));
         assert_eq!(cfg.max_consecutive_tx_rx_failures, 5);
         assert!(!cfg.op_recovery.enabled);
-        assert_eq!(cfg.op_recovery.max_attempts, 3);
+        assert_eq!(cfg.op_recovery.max_attempts, 5);
+        assert_eq!(cfg.op_recovery.stable_cycles_before_recovery, 50);
         assert_eq!(cfg.op_recovery.window, Duration::from_secs(60));
         assert_eq!(cfg.op_recovery.allowed_identities, None);
     }

@@ -157,6 +157,18 @@ fn track_op_drop(logged: &mut bool, all_op: bool) -> bool {
     }
 }
 
+fn advance_stable_cycles(current: u32, ok: bool) -> u32 {
+    if ok { current.saturating_add(1) } else { 0 }
+}
+
+fn should_service_op_recovery(
+    has_active_work: bool,
+    stable_cycles: u32,
+    required_stable_cycles: u32,
+) -> bool {
+    has_active_work && stable_cycles >= required_stable_cycles
+}
+
 async fn service_op_recovery(
     tracker: &mut OpRecoveryTracker,
     maindevice: &MainDevice<'_>,
@@ -656,6 +668,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         let mut consecutive_failures: u32 = 0;
         let mut op_drop_logged = false;
         let mut op_recovery = OpRecoveryTracker::new(self.current_config.op_recovery);
+        let required_stable_cycles = self
+            .current_config
+            .op_recovery
+            .stable_cycles_before_recovery;
+        let mut stable_tx_rx_cycles = required_stable_cycles;
         let ramp_started = Instant::now();
         let cycle_time_ns = self.current_config.target_cycle_time_us as i64 * 1000;
         let op_pdu_timeout = self.current_config.op_pdu_timeout;
@@ -679,11 +696,16 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             let cycle_start = Instant::now();
             let response = match with_op_timeout(group.tx_rx_dc(maindevice), op_pdu_timeout).await {
                 Ok(response) => {
-                    consecutive_failures = 0;
+                    if consecutive_failures > 0 {
+                        dc_frame_pi_state.integral = 0;
+                        consecutive_failures = 0;
+                    }
+                    stable_tx_rx_cycles = advance_stable_cycles(stable_tx_rx_cycles, true);
                     response
                 }
                 Err(error) => {
                     consecutive_failures += 1;
+                    stable_tx_rx_cycles = advance_stable_cycles(stable_tx_rx_cycles, false);
                     // The client may have dropped its handle, which is no reason to stop,
                     // so send results are ignored below.
 
@@ -846,7 +868,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             // Inside the window already reserved for the client side, so a
             // register read costs the cycle nothing it was going to use.
             self.service_diagnostic_request(maindevice).await;
-            if op_recovery.has_active_work() {
+            if should_service_op_recovery(
+                op_recovery.has_active_work(),
+                stable_tx_rx_cycles,
+                required_stable_cycles,
+            ) {
                 service_op_recovery(
                     &mut op_recovery,
                     maindevice,
@@ -1040,7 +1066,10 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_retryable, panic_message, track_op_drop, with_op_timeout};
+    use super::{
+        advance_stable_cycles, is_retryable, panic_message, should_service_op_recovery,
+        track_op_drop, with_op_timeout,
+    };
     use std::future::Future;
     use std::panic::catch_unwind;
     use std::pin::Pin;
@@ -1165,5 +1194,23 @@ mod tests {
         assert!(!track_op_drop(&mut logged, false));
         assert!(!track_op_drop(&mut logged, true));
         assert!(track_op_drop(&mut logged, false));
+    }
+
+    #[test]
+    fn op_recovery_debounce_resets_on_error_and_requires_threshold() {
+        let mut stable = 50;
+        stable = advance_stable_cycles(stable, false);
+        assert_eq!(stable, 0);
+        assert!(!should_service_op_recovery(true, stable, 50));
+
+        for _ in 0..49 {
+            stable = advance_stable_cycles(stable, true);
+            assert!(!should_service_op_recovery(true, stable, 50));
+        }
+
+        stable = advance_stable_cycles(stable, true);
+        assert_eq!(stable, 50);
+        assert!(should_service_op_recovery(true, stable, 50));
+        assert!(!should_service_op_recovery(false, stable, 50));
     }
 }
