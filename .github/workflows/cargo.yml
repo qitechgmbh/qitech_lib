@@ -64,7 +64,7 @@ jobs:
       - name: Format
         run: cargo fmt --all --check --verbose
 
- examples:
+  examples:
     runs-on: ubuntu-latest
 
     steps:
