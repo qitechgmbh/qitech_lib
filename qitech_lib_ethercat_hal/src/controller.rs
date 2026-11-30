@@ -399,6 +399,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             m.request_into_op()
         })?;
         self.consecutive_tx_rx_failures = 0;
+        self.last_op_cycle_start = None;
         self.state.store(EtherCATState::Op.into(), Relaxed);
         Ok(res.next_cycle_wait)
     }
@@ -416,6 +417,10 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         }
 
         let cycle_start = Instant::now();
+        if let Some(last) = self.last_op_cycle_start.replace(cycle_start) {
+            let period = cycle_start.duration_since(last);
+            self.cycle_time_us.store(period.as_micros() as u64, Relaxed);
+        }
         let res = match master.tx_rx() {
             Ok(res) => {
                 self.consecutive_tx_rx_failures = 0;

@@ -26,7 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 use triple_buffer::{Input, Output};
@@ -87,6 +87,8 @@ where
     subdevice_count: Arc<AtomicU64>, // maybe a Mailbox<Status> or smth like that makes more sense?
     /// Failed `tx_rx` cycles in a row in OP
     consecutive_tx_rx_failures: u32,
+    /// Start of the previous OP cycle, to measure the cycle time
+    last_op_cycle_start: Option<Instant>,
     interface: Option<String>,
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     state: Arc<AtomicU8>,
@@ -136,6 +138,7 @@ where
             interface,
             subdevice_count,
             consecutive_tx_rx_failures: 0,
+            last_op_cycle_start: None,
             subdevices,
             state,
             pending_state_change: None,
