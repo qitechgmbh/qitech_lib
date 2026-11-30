@@ -19,7 +19,21 @@ the first argument) where you can read and write the process data while it runs:
 cargo run --example mock_state_machine -- /tmp/qitech_mock.sock
 
 # in a second terminal
-echo "list" | socat - UNIX-CONNECT:/tmp/qitech_mock.sock                 # subdevices and their process data
+# ASSUMES LITTLE ENDIAN!!
+socat - UNIX-CONNECT:/tmp/qitech_mock.sock
+# You can then interactively send commands, for example: list.
+# List lists all terminals
+
+# set in <device_address> <byte_address> <byte>
+# in the example: set in 0x1000 0 0x03 sets both inputs to true on an EL1002
+
+# set out <device_address> <byte_address> <byte> 
+# sets output of the device address at a byte_address to the given byte
+
+# To Read what is set just do "get in 0x1000" to read inputs
+# Might need to make the get command also access byte offsets?
+# bit access might also be good, but id keep it simple i guess
+
 echo "set in 0x1000 0 0x03" | socat - UNIX-CONNECT:/tmp/qitech_mock.sock # turn both EL1002 inputs on
 echo "get out 0x1001" | socat - UNIX-CONNECT:/tmp/qitech_mock.sock       # read what the output terminal received
 ```
