@@ -1,0 +1,197 @@
+use crate::{EthercatDeviceIdentity, IdentifiedDevice};
+use bitvec::field::BitField;
+use qitech_lib_ethercat_hal::DeviceError;
+use qitech_lib_ethercat_hal::PdoError;
+
+use crate::{
+    DynamicEthercatDevice, EthercatDevice, EthercatDeviceProcessing, EthercatDynamicPDO,
+    NewEthercatDevice,
+};
+use qitech_lib_ethercat_hal::io::temperature_input::{
+    TemperatureInputDevice, TemperatureInputInput,
+};
+use qitech_lib_ethercat_hal::pdo::basic::Limit;
+
+// =============================================================================
+// WAGO 750-460 — 4-channel analog input for Pt1000/RTD resistance sensors
+// =============================================================================
+//
+// PDO format (per channel, 16 bits):
+//   Bits [15:0] — 16-bit signed measurement value, 0.1 °C per LSB
+//                 Valid range : -2000 (= -200.0 °C) … +8500 (= +850.0 °C)
+//                 Open circuit: module saturates at +8500 (= +850.0 °C)
+//                 Short circuit: module saturates at -2000 (= -200.0 °C)
+//
+// There are NO status bits packed into the low bits of the data word.
+// Wire-break / overrange detection is done by checking whether the value
+// is at or beyond the documented measurement limits.
+//
+// TX PDO: 4 × 16 bits = 64 bits  (16-bit-only mode, no optional status bytes)
+// RX PDO: 0 bits
+
+#[derive(Debug, Clone, Copy)]
+pub enum Wago750_460Port {
+    T1,
+    T2,
+    T3,
+    T4,
+}
+
+#[derive(Clone, Default)]
+pub struct Wago750_460TxPdo {
+    t1: u16,
+    t2: u16,
+    t3: u16,
+    t4: u16,
+}
+
+impl TemperatureInputDevice for Wago750_460 {
+    fn get_input(&self, port: usize) -> Result<TemperatureInputInput, DeviceError> {
+        let raw = match port {
+            0 => self.tx_pdo.t1,
+            1 => self.tx_pdo.t2,
+            2 => self.tx_pdo.t3,
+            3 => self.tx_pdo.t4,
+            _ => {
+                return Err(DeviceError::InvalidPort {
+                    device: "Wago750_460",
+                    port,
+                });
+            }
+        };
+        // Full 16-bit signed value, 0.1 °C per LSB — no status bits in the word.
+        let temp_raw = raw as i16;
+        let temperature = temp_raw as f32 / 10.0;
+        let overrange = temp_raw >= 8500;
+        let underrange = temp_raw <= -2000;
+        Ok(TemperatureInputInput {
+            temperature,
+            undervoltage: underrange,
+            overvoltage: overrange,
+            limit1: Limit::NotActive,
+            limit2: Limit::NotActive,
+            error: overrange || underrange,
+            txpdo_state: false,
+            txpdo_toggle: false,
+        })
+    }
+
+    fn get_port_count(&self) -> usize {
+        4
+    }
+}
+
+#[derive(Clone)]
+pub struct Wago750_460 {
+    tx_bit_offset: usize,
+    rx_bit_offset: usize,
+    tx_pdo: Wago750_460TxPdo,
+}
+
+impl DynamicEthercatDevice for Wago750_460 {}
+
+impl EthercatDynamicPDO for Wago750_460 {
+    fn get_tx_offset(&self) -> usize {
+        self.tx_bit_offset
+    }
+
+    fn get_rx_offset(&self) -> usize {
+        self.rx_bit_offset
+    }
+
+    fn set_tx_offset(&mut self, offset: usize) {
+        self.tx_bit_offset = offset
+    }
+
+    fn set_rx_offset(&mut self, offset: usize) {
+        self.rx_bit_offset = offset
+    }
+}
+
+impl EthercatDevice for Wago750_460 {
+    fn input(
+        &mut self,
+        input: &bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        self.tx_pdo.t1 = input[0..16].load_le::<u16>();
+        self.tx_pdo.t2 = input[16..32].load_le::<u16>();
+        self.tx_pdo.t3 = input[32..48].load_le::<u16>();
+        self.tx_pdo.t4 = input[48..64].load_le::<u16>();
+        Ok(())
+    }
+
+    fn input_len(&self) -> usize {
+        64
+    }
+
+    fn output(
+        &self,
+        _output: &mut bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        Ok(())
+    }
+
+    fn output_len(&self) -> usize {
+        0
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn is_module(&self) -> bool {
+        true
+    }
+
+    fn input_checked(
+        &mut self,
+        input: &bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        self.input(input)
+    }
+
+    fn output_checked(
+        &self,
+        _output: &mut bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        Ok(())
+    }
+
+    fn into_any_boxed(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+}
+
+impl EthercatDeviceProcessing for Wago750_460 {}
+
+impl NewEthercatDevice for Wago750_460 {
+    fn new() -> Self {
+        Self {
+            tx_bit_offset: 0,
+            rx_bit_offset: 0,
+            tx_pdo: Wago750_460TxPdo::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Wago750_460 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wago750_460")
+    }
+}
+
+impl IdentifiedDevice for Wago750_460 {
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
+            vendor: 0x00000021,
+            product: 0x046041b3,
+            // Revisions are only printed on the physical terminal itself
+            revisions: &[0],
+        }
+    }
+}

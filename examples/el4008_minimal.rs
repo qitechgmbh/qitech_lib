@@ -1,14 +1,13 @@
-use bitvec::slice::BitSlice;
-use ethercat_hal::{
-    BECKHOFF_VENDOR_ID, EtherCATState,
-    devices::{
-        EthercatDevice, NewEthercatDevice,
-        beckhoff_modules::el4008::{EL4008, EL4008_PRODUCT_ID},
-    },
-    init_ethercat,
-    io::analog_output::AnalogVoltageOutputDevice,
+use bitvec::{order::Lsb0, view::BitView};
+use qitech_lib_ethercat_hal::{
+    EtherCATState, init_ethercat, io::analog_output::AnalogVoltageOutputDevice,
+};
+use qitech_lib_ethercat_hal_devices::{
+    EthercatDevice, IdentifiedDevice, NewEthercatDevice, beckhoff_modules::el4008::EL4008,
 };
 use std::{env, time::Duration};
+
+const STATE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Minimal example for the EL4008 digital output (0V to 10V).
 ///
@@ -16,41 +15,21 @@ use std::{env, time::Duration};
 /// Best viewed with an oscilloscope.
 fn main() {
     let interface = env::args().nth(1).expect("No Interface-name given");
-    let eth_control = init_ethercat(&interface, None);
-    let mut eth_handle = eth_control.app_handle;
+    let mut eth_control = init_ethercat(&interface, None);
 
     eth_control
-        .channel
-        .request_state_change(EtherCATState::PreOp)
-        .expect("Channel was not ready");
-
-    // Wait for state change
-    loop {
-        let val = eth_handle.get_state();
-        match val {
-            EtherCATState::PreOp => break,
-            _ => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
+        .change_state(EtherCATState::PreOp, STATE_CHANGE_TIMEOUT)
+        .expect("Failed to go into PreOp");
 
     println!("preop");
 
     eth_control
-        .channel
-        .request_state_change(EtherCATState::Op)
+        .change_state(EtherCATState::Op, STATE_CHANGE_TIMEOUT)
         .expect("Failed to go into OP");
-
-    // Wait for state change
-    loop {
-        match eth_handle.get_state() {
-            EtherCATState::Op => break,
-            _ => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
 
     println!("op");
 
-    let subdevices = eth_handle.try_get_subdevices_vec_sync().unwrap();
+    let subdevices = eth_control.try_get_subdevices_vec_sync().unwrap();
 
     // This variable "knows" how to format the Rx PDOs for the EL4008
     let mut el4008: EL4008 = EL4008::new();
@@ -64,25 +43,24 @@ fn main() {
         }
 
         // We ONLY have outputs so no need to call get_inputs
-        if let Some(outputs) = eth_handle.write_outputs() {
+        if let Some(outputs) = eth_control.write_outputs() {
             for subdevice in &subdevices {
                 // Loop over the subdevices until the EL4008 is found
-                if subdevice.vendor == BECKHOFF_VENDOR_ID
-                    && subdevice.product_id == EL4008_PRODUCT_ID
-                {
+                if EL4008::identity().matches(subdevice) {
                     // Get the part of the Rx PDO that is used by the EL4008
-                    let subdevice_outputs = &mut outputs[subdevice.start_rx..subdevice.end_rx];
+                    let subdevice_outputs =
+                        &mut outputs.view_bits_mut::<Lsb0>()[subdevice.start_rx..subdevice.end_rx];
 
                     // Create the actual Rx PDO and put it into the output
                     el4008
-                        .output(BitSlice::from_slice_mut(subdevice_outputs))
+                        .output(subdevice_outputs)
                         .expect("Failed to write Rx PDO");
                 }
             }
         }
 
         // Send the output through the EtherCAT terminals
-        eth_handle.send_outputs();
+        eth_control.send_outputs();
         std::thread::sleep(Duration::from_millis(50));
     }
 }

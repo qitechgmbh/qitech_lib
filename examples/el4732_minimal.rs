@@ -1,15 +1,16 @@
-use bitvec::slice::BitSlice;
-use ethercat_hal::{
-    DcConfiguration, EtherCATState, MasterConfiguration, RtOptimizationConfig,
-    devices::{
-        EthercatDevice, EthercatDeviceProcessing,
-        beckhoff_modules::el4732::{EL4732, EL4732_PRODUCT_ID, EL4732Port},
-    },
-    init_ethercat,
+use bitvec::{order::Lsb0, view::BitView};
+use qitech_lib_ethercat_hal::{
+    DcConfiguration, EtherCATState, MasterConfiguration, RtOptimizationConfig, init_ethercat,
     io::analog_output::{AnalogOutputDevice, AnalogOutputOutput},
     set_current_thread_rt_priority,
 };
+use qitech_lib_ethercat_hal_devices::{
+    EthercatDevice, EthercatDeviceProcessing, IdentifiedDevice,
+    beckhoff_modules::el4732::{EL4732, EL4732Port},
+};
 use std::{env, f64::consts::PI, time::Duration};
+
+const STATE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn apply_rt() {
     let id = core_affinity::CoreId { id: 2 };
@@ -85,7 +86,7 @@ fn main() {
 
     let config = MasterConfiguration {
         target_cycle_time_us: cycle_time_us as usize,
-        tx_rx_config: ethercat_hal::MasterTxRxConfig::TxRxIoUring,
+        tx_rx_config: qitech_lib_ethercat_hal::MasterTxRxConfig::TxRxIoUring,
         dc_config,
         realtime_optimizations: Some(rt),
         wkc_mismatch_threshold: 5,
@@ -93,25 +94,16 @@ fn main() {
         max_consecutive_tx_rx_failures: 5,
     };
 
-    let eth_control = init_ethercat(&interface, Some(config));
-    let mut eth_handle = eth_control.app_handle;
+    let mut eth_control = init_ethercat(&interface, Some(config));
 
     eth_control
-        .channel
-        .request_state_change(EtherCATState::PreOp)
-        .expect("Channel was not ready");
-    loop {
-        if matches!(eth_handle.get_state(), EtherCATState::PreOp) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+        .change_state(EtherCATState::PreOp, STATE_CHANGE_TIMEOUT)
+        .expect("Failed to go into PreOp");
 
-    for subdevice in eth_handle.try_get_subdevices_vec_sync().unwrap() {
-        if subdevice.product_id == EL4732_PRODUCT_ID {
+    for subdevice in eth_control.try_get_subdevices_vec_sync().unwrap() {
+        if EL4732::identity().matches(&subdevice) {
             if oversampling_factor > 1 {
                 eth_control
-                    .channel
                     .configure_oversampling(
                         subdevice.device_address,
                         el4732.configuration.oversampling_config.clone(),
@@ -121,32 +113,22 @@ fn main() {
 
             let s1 = Duration::from_micros(sync1_period_us);
             eth_control
-                .channel
                 .enable_dc_sync01(subdevice.device_address, s1)
                 .expect("Failed to enable DC sync01");
         }
     }
 
     eth_control
-        .channel
-        .request_state_change(EtherCATState::Op)
-        .expect("Channel was not ready");
-    std::thread::sleep(Duration::from_millis(5000));
-    loop {
-        if eth_handle.check_all_op() {
-            break;
-        } else {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+        .change_state(EtherCATState::Op, STATE_CHANGE_TIMEOUT)
+        .expect("Failed to go into OP");
 
     println!(
         "EL4732 running: {}Hz sine, oversample factor {}, cycle {}us, sync0 {}us, sync1 {}us",
         sinewave_freq, oversampling_factor, cycle_time_us, sync0_period_us, sync1_period_us
     );
 
-    let mut last_cycle = eth_handle.get_current_cycle();
-    let subdevices = eth_handle.try_get_subdevices_vec_sync().unwrap();
+    let mut last_cycle = eth_control.get_current_cycle();
+    let subdevices = eth_control.try_get_subdevices_vec_sync().unwrap();
     apply_rt();
     loop {
         for (i, slot) in samples_ch1.iter_mut().enumerate() {
@@ -156,7 +138,7 @@ fn main() {
 
         {
             let output = loop {
-                if let Some(out) = eth_handle.write_outputs() {
+                if let Some(out) = eth_control.write_outputs() {
                     break out;
                 }
             };
@@ -170,22 +152,21 @@ fn main() {
             }
 
             for subdevice in &subdevices {
-                if subdevice.product_id == EL4732_PRODUCT_ID {
+                if EL4732::identity().matches(subdevice) {
                     el4732
                         .output_pre_process()
                         .expect("Failed to prepare output");
-                    let out = &mut output[subdevice.start_rx..subdevice.end_rx];
-                    el4732
-                        .output(BitSlice::from_slice_mut(out))
-                        .expect("Failed to write output");
+                    let out =
+                        &mut output.view_bits_mut::<Lsb0>()[subdevice.start_rx..subdevice.end_rx];
+                    el4732.output(out).expect("Failed to write output");
                 }
             }
         }
-        let current_cycle = eth_handle.get_current_cycle();
+        let current_cycle = eth_control.get_current_cycle();
         let cycles_elapsed = current_cycle.wrapping_sub(last_cycle);
         last_cycle = current_cycle;
 
         phase = (phase + phase_step_per_cycle * cycles_elapsed as f64) % (2.0 * PI);
-        eth_handle.send_outputs();
+        eth_control.send_outputs();
     }
 }

@@ -1,0 +1,308 @@
+use crate::{
+    DynamicEthercatDevice, EthercatDevice, EthercatDeviceProcessing, EthercatDynamicPDO,
+    NewEthercatDevice,
+};
+use qitech_lib_ethercat_hal::DeviceError;
+use qitech_lib_ethercat_hal::PdoError;
+use qitech_lib_ethercat_hal::device::EthercatDeviceIdentity;
+use qitech_lib_ethercat_hal::device::IdentifiedDevice;
+use qitech_lib_ethercat_hal::{
+    io::digital_input::DigitalInputDevice, io::digital_output::DigitalOutputDevice,
+};
+
+#[derive(Debug, Clone)]
+pub enum Wago750_1506OutputPort {
+    DO1,
+    DO2,
+    DO3,
+    DO4,
+    DO5,
+    DO6,
+    DO7,
+    DO8,
+}
+
+impl From<Wago750_1506OutputPort> for usize {
+    fn from(value: Wago750_1506OutputPort) -> Self {
+        match value {
+            Wago750_1506OutputPort::DO1 => 0,
+            Wago750_1506OutputPort::DO2 => 1,
+            Wago750_1506OutputPort::DO3 => 2,
+            Wago750_1506OutputPort::DO4 => 3,
+            Wago750_1506OutputPort::DO5 => 4,
+            Wago750_1506OutputPort::DO6 => 5,
+            Wago750_1506OutputPort::DO7 => 6,
+            Wago750_1506OutputPort::DO8 => 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Wago750_1506InputPort {
+    DI1,
+    DI2,
+    DI3,
+    DI4,
+    DI5,
+    DI6,
+    DI7,
+    DI8,
+}
+
+impl From<Wago750_1506InputPort> for usize {
+    fn from(value: Wago750_1506InputPort) -> Self {
+        match value {
+            Wago750_1506InputPort::DI1 => 0,
+            Wago750_1506InputPort::DI2 => 1,
+            Wago750_1506InputPort::DI3 => 2,
+            Wago750_1506InputPort::DI4 => 3,
+            Wago750_1506InputPort::DI5 => 4,
+            Wago750_1506InputPort::DI6 => 5,
+            Wago750_1506InputPort::DI7 => 6,
+            Wago750_1506InputPort::DI8 => 7,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Wago750_1506RxPdo {
+    port1: bool,
+    port2: bool,
+    port3: bool,
+    port4: bool,
+    port5: bool,
+    port6: bool,
+    port7: bool,
+    port8: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Wago750_1506TxPdo {
+    port1: bool,
+    port2: bool,
+    port3: bool,
+    port4: bool,
+    port5: bool,
+    port6: bool,
+    port7: bool,
+    port8: bool,
+}
+
+impl DigitalInputDevice for Wago750_1506 {
+    fn get_input(&self, port: usize) -> Result<bool, DeviceError> {
+        let val = match port {
+            0 => self.tx_pdo.port1,
+            1 => self.tx_pdo.port2,
+            2 => self.tx_pdo.port3,
+            3 => self.tx_pdo.port4,
+            4 => self.tx_pdo.port5,
+            5 => self.tx_pdo.port6,
+            6 => self.tx_pdo.port7,
+            7 => self.tx_pdo.port8,
+            _ => {
+                return Err(DeviceError::InvalidPort {
+                    device: "Wago750_1506",
+                    port,
+                });
+            }
+        };
+        Ok(val)
+    }
+
+    fn get_port_count(&self) -> usize {
+        8
+    }
+}
+
+impl DigitalOutputDevice for Wago750_1506 {
+    /// Writes the new output value into the device's RXPDO structure (in-memory PDI).
+    fn set_output(&mut self, port: usize, value: bool) {
+        // The DigitalOutputOutput is converted to a bool using the From trait
+        let output_value: bool = value.into();
+        match port {
+            0 => self.rx_pdo.port1 = output_value,
+            1 => self.rx_pdo.port2 = output_value,
+            2 => self.rx_pdo.port3 = output_value,
+            3 => self.rx_pdo.port4 = output_value,
+            4 => self.rx_pdo.port5 = output_value,
+            5 => self.rx_pdo.port6 = output_value,
+            6 => self.rx_pdo.port7 = output_value,
+            7 => self.rx_pdo.port8 = output_value,
+            _ => (),
+        }
+    }
+
+    fn get_port_count(&self) -> usize {
+        8
+    }
+}
+
+#[derive(Clone)]
+pub struct Wago750_1506 {
+    tx_bit_offset: usize,
+    rx_bit_offset: usize,
+    // Should always have on but not when calling constructor
+    rx_pdo: Wago750_1506RxPdo,
+    tx_pdo: Wago750_1506TxPdo,
+}
+
+impl DynamicEthercatDevice for Wago750_1506 {}
+
+impl EthercatDynamicPDO for Wago750_1506 {
+    fn get_tx_offset(&self) -> usize {
+        self.tx_bit_offset
+    }
+
+    fn get_rx_offset(&self) -> usize {
+        self.rx_bit_offset
+    }
+
+    fn set_tx_offset(&mut self, offset: usize) {
+        self.tx_bit_offset = offset
+    }
+
+    fn set_rx_offset(&mut self, offset: usize) {
+        self.rx_bit_offset = offset
+    }
+}
+
+impl Wago750_1506 {}
+
+impl EthercatDevice for Wago750_1506 {
+    fn into_any_boxed(self: Box<Self>) -> Box<dyn std::any::Any> {
+        self
+    }
+    fn input(
+        &mut self,
+        input: &bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        let idx1 = Into::<usize>::into(Wago750_1506InputPort::DI1);
+        self.tx_pdo.port1 = *input.get(idx1).expect("Bit 1 out of bounds");
+        let idx2 = Into::<usize>::into(Wago750_1506InputPort::DI2);
+        self.tx_pdo.port2 = *input.get(idx2).expect("Bit 2 out of bounds");
+        let idx3 = Into::<usize>::into(Wago750_1506InputPort::DI3);
+        self.tx_pdo.port3 = *input.get(idx3).expect("Bit 3 out of bounds");
+        let idx4 = Into::<usize>::into(Wago750_1506InputPort::DI4);
+        self.tx_pdo.port4 = *input.get(idx4).expect("Bit 4 out of bounds");
+        let idx5 = Into::<usize>::into(Wago750_1506InputPort::DI5);
+        self.tx_pdo.port5 = *input.get(idx5).expect("Bit 5 out of bounds");
+        let idx6 = Into::<usize>::into(Wago750_1506InputPort::DI6);
+        self.tx_pdo.port6 = *input.get(idx6).expect("Bit 6 out of bounds");
+        let idx7 = Into::<usize>::into(Wago750_1506InputPort::DI7);
+        self.tx_pdo.port7 = *input.get(idx7).expect("Bit 7 out of bounds");
+        let idx8 = Into::<usize>::into(Wago750_1506InputPort::DI8);
+        self.tx_pdo.port8 = *input.get(idx8).expect("Bit 8 out of bounds");
+        Ok(())
+    }
+
+    fn input_len(&self) -> usize {
+        8
+    }
+
+    fn output(
+        &self,
+        output: &mut bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO1),
+            self.rx_pdo.port1,
+        );
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO2),
+            self.rx_pdo.port2,
+        );
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO3),
+            self.rx_pdo.port3,
+        );
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO4),
+            self.rx_pdo.port4,
+        );
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO5),
+            self.rx_pdo.port5,
+        );
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO6),
+            self.rx_pdo.port6,
+        );
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO7),
+            self.rx_pdo.port7,
+        );
+        output.set(
+            Into::<usize>::into(Wago750_1506OutputPort::DO8),
+            self.rx_pdo.port8,
+        );
+        Ok(())
+    }
+
+    fn output_len(&self) -> usize {
+        8
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+
+    fn is_module(&self) -> bool {
+        true
+    }
+
+    fn input_checked(
+        &mut self,
+        _input: &bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        Ok(())
+    }
+
+    fn output_checked(
+        &self,
+        _output: &mut bitvec::prelude::BitSlice<u8, bitvec::prelude::Lsb0>,
+    ) -> Result<(), PdoError> {
+        Ok(())
+    }
+}
+
+impl EthercatDeviceProcessing for Wago750_1506 {
+    fn input_post_process(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+
+    fn output_pre_process(&mut self) -> Result<(), DeviceError> {
+        Ok(())
+    }
+}
+
+impl NewEthercatDevice for Wago750_1506 {
+    fn new() -> Self {
+        Self {
+            tx_bit_offset: 0,
+            rx_bit_offset: 0,
+            rx_pdo: Wago750_1506RxPdo::default(),
+            tx_pdo: Wago750_1506TxPdo::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for Wago750_1506 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Wago750_1506")
+    }
+}
+
+impl IdentifiedDevice for Wago750_1506 {
+    fn identity() -> EthercatDeviceIdentity {
+        EthercatDeviceIdentity {
+            // Modules have no vendor id of their own, it is the vendor of the 750-354 coupler
+            vendor: 0x00000021,
+            product: 2147483779,
+            revisions: &[0],
+        }
+    }
+}
