@@ -18,6 +18,7 @@ use crate::{EtherCATController, Mailbox, set_current_thread_rt_priority};
 use crate::{MasterTxRxConfig, RtOptimizationConfig};
 use crate::{OpCycleError, OpCycleFailure};
 use ethercrab::std::ethercat_now;
+use ethercrab::subdevice_group::CycleInfo;
 use ethercrab::{
     MainDevice, MainDeviceConfig, RegisterAddress, RetryBehaviour, SubDeviceGroup, Timeouts,
     subdevice_group::{DcConfiguration, HasDc, NoDc, Op, PreOpPdi},
@@ -520,9 +521,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     ) -> Result<(), EthercatErr> {
         let mut dc_frame_pi_state = DcFramePiState::default();
         let mut is_all_op = false;
-        let mut not_all_op_cycles: u32 = 0;
         let mut consecutive_failures: u32 = 0;
-        let ramp_started = Instant::now();
         let cycle_time_ns = self.current_config.target_cycle_time_us as i64 * 1000;
         let group = group_opt.unwrap();
         loop {
@@ -602,7 +601,6 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     }
                     self.all_subdevices_operational.store(true, Relaxed);
                     drop(subdevice_guard);
-                    not_all_op_cycles = 0;
                     is_all_op = true;
                     if let Some(response_channel) = self.pending_state_change.take() {
                         send_response(response_channel, ChannelResponse::ChangeState(Ok(())));

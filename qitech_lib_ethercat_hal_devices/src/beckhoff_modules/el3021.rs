@@ -181,7 +181,8 @@ impl Configuration for EL3021Configuration {
 
 #[derive(Debug, Clone, Default)]
 pub enum EL3021PredefinedPdoAssignment {
-    #[default] Standard,
+    #[default]
+    Standard,
     Compact,
 }
 

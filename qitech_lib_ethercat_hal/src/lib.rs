@@ -811,26 +811,6 @@ pub fn set_current_thread_rt_priority(_priority: i32) {
     tracing::warn!("Real-time scheduling is not available on this platform");
 }
 
-#[derive(Debug, Clone)]
-pub enum OpCycleFailure {
-    /// `tx_rx` returned an error
-    TxRx(ethercrab::error::Error),
-    /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
-    TxRxThreadExited(String),
-}
-
-/// Sent to the client for every failed `tx_rx` in OP.
-#[derive(Debug, Clone)]
-pub struct OpCycleError {
-    /// Value of the cycle counter when the failure happened
-    pub cycle: u64,
-    pub failure: OpCycleFailure,
-    /// Failures in a row, including this one. Reset by the next successful cycle.
-    pub consecutive_failures: u32,
-    /// The controller stops after sending this error
-    pub fatal: bool,
-}
-
 /// Which ethercrab TX/RX task the TX/RX thread runs.
 // XDP should in theory be most performant, ethercrab has it behind its `xdp` feature
 #[derive(Clone, Debug)]
