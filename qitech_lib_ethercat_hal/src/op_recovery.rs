@@ -20,6 +20,10 @@ const MAX_TRACKED_ATTEMPTS: usize = 8;
 pub struct OpRecoveryConfig {
     pub enabled: bool,
     pub max_attempts: u32,
+    /// Maximum consecutive `Inspect` register read failures before locking out a subdevice,
+    /// tracked separately from `WriteOp` attempts so brief cable bounce during reads does not
+    /// exhaust the circuit-breaker budget.
+    pub max_inspect_retries: u32,
     pub window: Duration,
     pub step_interval: Duration,
     pub op_confirm_timeout: Duration,
@@ -35,6 +39,7 @@ impl Default for OpRecoveryConfig {
         Self {
             enabled: false,
             max_attempts: 5,
+            max_inspect_retries: 60,
             window: Duration::from_secs(60),
             step_interval: Duration::from_millis(50),
             op_confirm_timeout: Duration::from_millis(500),
@@ -86,14 +91,20 @@ pub enum RecoveryAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectDecision {
     NeedsAck {
+        raw_al_status: u16,
         status_code: Option<AlStatusCode>,
     },
-    NeedsOpRequest,
+    NeedsOpRequest {
+        raw_al_status: u16,
+    },
     LockedOut {
         state: Option<SubDeviceState>,
         error_flag: bool,
         status_code: Option<AlStatusCode>,
         reason: &'static str,
+    },
+    RetryReadFailure {
+        inspect_failures: u32,
     },
     RetryLater,
 }
@@ -103,6 +114,8 @@ pub enum RecoveryEvent {
     Recovered {
         index: usize,
         attempts_in_window: u32,
+        downtime: Duration,
+        last_status_code: Option<AlStatusCode>,
     },
     NonTargetLockedOut {
         index: usize,
@@ -127,6 +140,9 @@ struct SlotState {
     phase: SlotPhase,
     attempts: [Option<Instant>; MAX_TRACKED_ATTEMPTS],
     next_attempt_slot: usize,
+    inspect_failures: u32,
+    dropped_at: Option<Instant>,
+    last_status_code: Option<AlStatusCode>,
     pending_event: Option<RecoveryEvent>,
 }
 
@@ -136,6 +152,9 @@ impl SlotState {
             phase: SlotPhase::Idle,
             attempts: [None; MAX_TRACKED_ATTEMPTS],
             next_attempt_slot: 0,
+            inspect_failures: 0,
+            dropped_at: None,
+            last_status_code: None,
             pending_event: None,
         }
     }
@@ -203,12 +222,21 @@ impl OpRecoveryTracker {
             if state == SubDeviceState::Op {
                 if !matches!(slot.phase, SlotPhase::Idle) {
                     if !matches!(slot.phase, SlotPhase::LockedOut) {
+                        let downtime = slot
+                            .dropped_at
+                            .map(|t| now.saturating_duration_since(t))
+                            .unwrap_or(Duration::ZERO);
                         slot.pending_event = Some(RecoveryEvent::Recovered {
                             index,
                             attempts_in_window: slot.attempts_in_window(now, self.config.window),
+                            downtime,
+                            last_status_code: slot.last_status_code,
                         });
                     }
                     slot.phase = SlotPhase::Idle;
+                    slot.inspect_failures = 0;
+                    slot.dropped_at = None;
+                    slot.last_status_code = None;
                 }
                 continue;
             }
@@ -230,6 +258,9 @@ impl OpRecoveryTracker {
                         });
                         continue;
                     }
+                    slot.dropped_at = Some(now);
+                    slot.inspect_failures = 0;
+                    slot.last_status_code = None;
                     slot.phase = SlotPhase::NeedInspect { earliest: now };
                 }
                 SlotPhase::WaitingForOp { requested_at }
@@ -294,30 +325,34 @@ impl OpRecoveryTracker {
         };
 
         let Ok(raw_status) = al_status else {
-            slot.record_attempt(now);
-            let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
-            if slot.attempts_in_window(now, self.config.window) >= max_attempts {
+            slot.inspect_failures = slot.inspect_failures.saturating_add(1);
+            if slot.inspect_failures >= self.config.max_inspect_retries {
                 slot.phase = SlotPhase::LockedOut;
                 return InspectDecision::LockedOut {
                     state: None,
                     error_flag: false,
                     status_code: al_status_code,
-                    reason: "recovery budget exhausted after register read failures",
+                    reason: "inspect register read retry limit exhausted",
                 };
             }
             slot.phase = SlotPhase::NeedInspect {
                 earliest: now + self.config.step_interval,
             };
-            return InspectDecision::RetryLater;
+            return InspectDecision::RetryReadFailure {
+                inspect_failures: slot.inspect_failures,
+            };
         };
 
         let (state, error_flag) = decode_al_status(raw_status);
         if state == Some(SubDeviceState::Op) && !error_flag {
+            slot.inspect_failures = 0;
             slot.phase = SlotPhase::Idle;
             return InspectDecision::RetryLater;
         }
 
         if state != Some(SubDeviceState::SafeOp) {
+            slot.inspect_failures = 0;
+            slot.last_status_code = al_status_code;
             slot.phase = SlotPhase::LockedOut;
             return InspectDecision::LockedOut {
                 state,
@@ -329,14 +364,25 @@ impl OpRecoveryTracker {
 
         if error_flag {
             let Some(code) = al_status_code else {
-                slot.phase = SlotPhase::LockedOut;
-                return InspectDecision::LockedOut {
-                    state,
-                    error_flag,
-                    status_code: None,
-                    reason: "failed to read AL status code while ERR flag was set",
+                slot.inspect_failures = slot.inspect_failures.saturating_add(1);
+                if slot.inspect_failures >= self.config.max_inspect_retries {
+                    slot.phase = SlotPhase::LockedOut;
+                    return InspectDecision::LockedOut {
+                        state,
+                        error_flag,
+                        status_code: None,
+                        reason: "failed to read AL status code while ERR flag was set",
+                    };
+                }
+                slot.phase = SlotPhase::NeedInspect {
+                    earliest: now + self.config.step_interval,
+                };
+                return InspectDecision::RetryReadFailure {
+                    inspect_failures: slot.inspect_failures,
                 };
             };
+            slot.inspect_failures = 0;
+            slot.last_status_code = Some(code);
             if !is_recoverable_al_status_code(code) {
                 slot.phase = SlotPhase::LockedOut;
                 return InspectDecision::LockedOut {
@@ -345,6 +391,13 @@ impl OpRecoveryTracker {
                     status_code: Some(code),
                     reason: "AL status code is not in recoverable communication allowlist",
                 };
+            }
+        } else {
+            slot.inspect_failures = 0;
+            if let Some(code) = al_status_code
+                && (code != AlStatusCode::NoError || slot.last_status_code.is_none())
+            {
+                slot.last_status_code = Some(code);
             }
         }
 
@@ -362,11 +415,14 @@ impl OpRecoveryTracker {
         if error_flag {
             slot.phase = SlotPhase::NeedAck { earliest: now };
             InspectDecision::NeedsAck {
+                raw_al_status: raw_status,
                 status_code: al_status_code,
             }
         } else {
             slot.phase = SlotPhase::NeedOpRequest { earliest: now };
-            InspectDecision::NeedsOpRequest
+            InspectDecision::NeedsOpRequest {
+                raw_al_status: raw_status,
+            }
         }
     }
 
@@ -410,6 +466,7 @@ mod tests {
         OpRecoveryTracker::new(OpRecoveryConfig {
             enabled: true,
             max_attempts: 3,
+            max_inspect_retries: 60,
             window: Duration::from_secs(60),
             step_interval: Duration::from_millis(50),
             op_confirm_timeout: Duration::from_millis(500),
@@ -423,6 +480,7 @@ mod tests {
         let cfg = OpRecoveryConfig::default();
         assert!(!cfg.enabled);
         assert_eq!(cfg.max_attempts, 5);
+        assert_eq!(cfg.max_inspect_retries, 60);
         assert_eq!(cfg.stable_cycles_before_recovery, 50);
         assert_eq!(cfg.window, Duration::from_secs(60));
     }
@@ -443,6 +501,7 @@ mod tests {
         assert_eq!(
             decision,
             InspectDecision::NeedsAck {
+                raw_al_status: 0x0014,
                 status_code: Some(AlStatusCode::SyncManagerWatchdog),
             }
         );
@@ -461,7 +520,9 @@ mod tests {
         );
         assert_eq!(
             tracker.on_inspect_result(0, Ok(0x0004), Some(AlStatusCode::NoError), t1),
-            InspectDecision::NeedsOpRequest
+            InspectDecision::NeedsOpRequest {
+                raw_al_status: 0x0004,
+            }
         );
         assert_eq!(
             tracker.next_action(t1),
@@ -470,12 +531,15 @@ mod tests {
         tracker.on_write_result(0, false, true, t1);
         assert_eq!(tracker.next_action(t1), None);
 
-        tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t1);
+        let t2 = t1 + Duration::from_millis(20);
+        tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t2);
         assert_eq!(
             tracker.take_event(),
             Some(RecoveryEvent::Recovered {
                 index: 0,
                 attempts_in_window: 1,
+                downtime: Duration::from_millis(70),
+                last_status_code: Some(AlStatusCode::SyncManagerWatchdog),
             })
         );
         assert!(!tracker.has_active_work());
@@ -493,7 +557,9 @@ mod tests {
         );
         assert_eq!(
             tracker.on_inspect_result(0, Ok(0x0004), Some(AlStatusCode::NoError), t0),
-            InspectDecision::NeedsOpRequest
+            InspectDecision::NeedsOpRequest {
+                raw_al_status: 0x0004,
+            }
         );
         assert_eq!(
             tracker.next_action(t0),
@@ -581,6 +647,7 @@ mod tests {
                     t
                 ),
                 InspectDecision::NeedsAck {
+                    raw_al_status: 0x0014,
                     status_code: Some(AlStatusCode::SynchronizationError),
                 }
             );
@@ -592,7 +659,9 @@ mod tests {
             );
             assert_eq!(
                 tracker.on_inspect_result(0, Ok(0x0004), Some(AlStatusCode::NoError), t_op),
-                InspectDecision::NeedsOpRequest
+                InspectDecision::NeedsOpRequest {
+                    raw_al_status: 0x0004,
+                }
             );
             tracker.on_write_result(0, false, true, t_op);
             tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t_op);
@@ -628,9 +697,102 @@ mod tests {
                 t_later
             ),
             InspectDecision::NeedsAck {
+                raw_al_status: 0x0014,
                 status_code: Some(AlStatusCode::SyncManagerWatchdog),
             }
         );
+    }
+
+    #[test]
+    fn inspect_read_failures_do_not_exhaust_write_op_budget() {
+        let mut tracker = tracker_for_el70xx();
+        let t0 = Instant::now();
+        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t0);
+
+        for i in 1..=10u32 {
+            let t = t0 + Duration::from_millis(u64::from(i) * 50);
+            assert_eq!(
+                tracker.next_action(t),
+                Some(RecoveryAction::Inspect { index: 0 })
+            );
+            let decision = if i <= 5 {
+                tracker.on_inspect_result(0, Err(()), None, t)
+            } else {
+                tracker.on_inspect_result(0, Ok(0x0014), None, t)
+            };
+            assert_eq!(
+                decision,
+                InspectDecision::RetryReadFailure {
+                    inspect_failures: i
+                }
+            );
+            assert!(!tracker.is_locked_out(0));
+        }
+
+        let t_ok = t0 + Duration::from_millis(600);
+        assert_eq!(
+            tracker.next_action(t_ok),
+            Some(RecoveryAction::Inspect { index: 0 })
+        );
+        assert_eq!(
+            tracker.on_inspect_result(0, Ok(0x0014), Some(AlStatusCode::SyncManagerWatchdog), t_ok),
+            InspectDecision::NeedsAck {
+                raw_al_status: 0x0014,
+                status_code: Some(AlStatusCode::SyncManagerWatchdog),
+            }
+        );
+        tracker.on_write_result(0, true, true, t_ok);
+
+        let t_op = t_ok + Duration::from_millis(50);
+        assert_eq!(
+            tracker.on_inspect_result(0, Ok(0x0004), Some(AlStatusCode::NoError), t_op),
+            InspectDecision::NeedsOpRequest {
+                raw_al_status: 0x0004,
+            }
+        );
+        tracker.on_write_result(0, false, true, t_op);
+        tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t_op);
+        assert_eq!(
+            tracker.take_event(),
+            Some(RecoveryEvent::Recovered {
+                index: 0,
+                attempts_in_window: 1,
+                downtime: Duration::from_millis(650),
+                last_status_code: Some(AlStatusCode::SyncManagerWatchdog),
+            })
+        );
+    }
+
+    #[test]
+    fn inspect_read_failures_lock_out_at_max_inspect_retries() {
+        let mut tracker = OpRecoveryTracker::new(OpRecoveryConfig {
+            enabled: true,
+            max_attempts: 3,
+            max_inspect_retries: 3,
+            window: Duration::from_secs(60),
+            step_interval: Duration::from_millis(50),
+            op_confirm_timeout: Duration::from_millis(500),
+            stable_cycles_before_recovery: 50,
+            allowed_identities: Some(&[EL7031_ID]),
+        });
+        let t0 = Instant::now();
+        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t0);
+
+        assert_eq!(
+            tracker.on_inspect_result(0, Err(()), None, t0),
+            InspectDecision::RetryReadFailure {
+                inspect_failures: 1
+            }
+        );
+        assert_eq!(
+            tracker.on_inspect_result(0, Ok(0x0014), None, t0 + Duration::from_millis(50)),
+            InspectDecision::RetryReadFailure {
+                inspect_failures: 2
+            }
+        );
+        let locked = tracker.on_inspect_result(0, Err(()), None, t0 + Duration::from_millis(100));
+        assert!(matches!(locked, InspectDecision::LockedOut { .. }));
+        assert!(tracker.is_locked_out(0));
     }
 
     #[test]

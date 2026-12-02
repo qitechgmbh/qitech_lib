@@ -809,6 +809,8 @@ pub struct OpCycleError {
     pub failure: OpCycleFailure,
     /// Failures in a row, including this one. Reset by the next successful cycle.
     pub consecutive_failures: u32,
+    /// Wall-clock duration since the start of the current consecutive failure streak.
+    pub failure_duration: Duration,
     /// The controller stops after sending this error
     pub fatal: bool,
 }
@@ -884,6 +886,10 @@ pub struct MasterConfiguration {
     /// frame slot) tolerated in OP. The next one stops the controller. Any other error, and
     /// the TX/RX thread stopping, stop it immediately.
     pub max_consecutive_tx_rx_failures: u32,
+    /// Optional wall-clock duration cap for consecutive transient `tx_rx` failures in OP.
+    /// When set, a failure streak aborts once `failure_duration >= max_consecutive_failure_duration`
+    /// (in addition to the `max_consecutive_tx_rx_failures` count cap).
+    pub max_consecutive_failure_duration: Option<Duration>,
     /// Global EtherCrab PDU timeout used for Init, PreOp, SDO, and EEPROM operations.
     pub pdu_timeout: Duration,
     /// Per-cycle deadline for cyclic `tx_rx_dc` exchanges in OP.
@@ -902,6 +908,7 @@ impl Default for MasterConfiguration {
             wkc_mismatch_threshold: 5,
             op_ramp_grace_cycles: 10000,
             max_consecutive_tx_rx_failures: 5,
+            max_consecutive_failure_duration: None,
             pdu_timeout: Duration::from_millis(300),
             op_pdu_timeout: Duration::from_millis(10),
             op_recovery: OpRecoveryConfig::default(),
@@ -1049,8 +1056,10 @@ mod tests {
         assert_eq!(cfg.pdu_timeout, Duration::from_millis(300));
         assert_eq!(cfg.op_pdu_timeout, Duration::from_millis(10));
         assert_eq!(cfg.max_consecutive_tx_rx_failures, 5);
+        assert!(cfg.max_consecutive_failure_duration.is_none());
         assert!(!cfg.op_recovery.enabled);
         assert_eq!(cfg.op_recovery.max_attempts, 5);
+        assert_eq!(cfg.op_recovery.max_inspect_retries, 60);
         assert_eq!(cfg.op_recovery.stable_cycles_before_recovery, 50);
         assert_eq!(cfg.op_recovery.window, Duration::from_secs(60));
         assert_eq!(cfg.op_recovery.allowed_identities, None);
