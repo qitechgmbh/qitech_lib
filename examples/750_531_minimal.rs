@@ -1,129 +1,82 @@
-use bitvec::{order::Lsb0, slice::BitSlice};
-use ethercat_hal::{
-    EtherCATState,
-    devices::{
-        EthercatDevice, NewEthercatDevice,
-        wago_modules::{
-            wago_750_354::{WAGO_750_354_IDENTITY_A, Wago750_354},
-            wago_750_531::Wago750_531,
-        },
-    },
-    init_ethercat,
+use bitvec::{order::Lsb0, view::BitView};
+use qitech_lib_ethercat_hal::{
+    EtherCATState, convert_module_to_meta_ethercat_device, init_ethercat,
     io::digital_output::DigitalOutputDevice,
 };
+use qitech_lib_ethercat_hal_devices::{
+    EthercatDevice, IdentifiedDevice, NewEthercatDevice,
+    wago_modules::{wago_750_354::Wago750_354, wago_750_531::Wago750_531},
+};
 use std::{env, time::Duration};
+const STATE_CHANGE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// This example showcases a very bare bones application to toggle the outputs
-/// on a Wago 750-531 (4x digital output) sitting behind a Wago 750-354 coupler.
 fn main() {
-    // Initialize EtherCAT Master with the default configuration
     let interface = env::args().nth(1).expect("No Interface-name given");
-    let eth_control = init_ethercat(&interface, None);
-    let mut eth_handle = eth_control.app_handle;
+    // Initialize the Bus State: Init
+    let mut eth_control = init_ethercat(&interface, None);
 
     // Transition to PreOp
     eth_control
-        .channel
-        .request_state_change(EtherCATState::PreOp)
-        .expect("Channel was not ready");
-    loop {
-        match eth_handle.get_state() {
-            EtherCATState::PreOp => break,
-            _ => std::thread::sleep(Duration::from_millis(10)),
-        }
-    }
+        .change_state(EtherCATState::PreOp, STATE_CHANGE_TIMEOUT)
+        .expect("Failed to go into PreOp");
 
-    println!(
-        "Found {:?} EtherCAT terminals",
-        eth_handle.get_subdevice_count()
-    );
-
-    let subdevices = eth_handle.try_get_subdevices_vec_sync().unwrap();
-    for sdev in &subdevices {
-        println!(" - {:?}", sdev);
-    }
-
+    // Find devices in Preop
+    let subdevices = eth_control.try_get_subdevices_vec_sync().unwrap();
     // Find the Wago 750-354 coupler subdevice
-    // WAGO_750_354_IDENTITY_A is a (vendor_id, product_id, revision) tuple
     let coupler_subdev = subdevices
         .iter()
-        .find(|s| {
-            s.vendor == WAGO_750_354_IDENTITY_A.0 && s.product_id == WAGO_750_354_IDENTITY_A.1
-        })
+        .find(|s| Wago750_354::identity().matches(s))
         .expect("No Wago 750-354 coupler found on the bus");
 
-    // Initialize the coupler and discover its bus modules (750-531, etc.)
-    let mut coupler = Wago750_354::new();
-    let modules =
-        Wago750_354::initialize_modules(eth_control.channel.clone(), coupler_subdev.device_address)
-            .expect("Failed to initialize coupler modules");
-    for module in &modules {
-        println!(
-            "  Found module: {} (product_id: 0x{:08x})",
-            module.name, module.product_id
-        );
-    }
-    for module in modules {
-        coupler.set_module(module);
-    }
-    coupler.init_slot_modules(eth_control.channel.clone(), coupler_subdev.device_address);
+    // Devices connected to 750-354 are not actual ethercat terminals and are commonly called "modules"
+    let modules = eth_control
+        .get_channel()
+        .get_modules(coupler_subdev.device_address, coupler_subdev.vendor, None)
+        .unwrap();
 
-    // Verify slot 0 has a device
-    assert!(
-        coupler.slot_devices[0].is_some(),
-        "No device in slot 0 — is the 750-531 registered in init_slot_modules?"
-    );
-
-    println!("Wago 750-531 found in slot 0, starting output loop...");
-
-    // Transition to Op
     eth_control
-        .channel
-        .request_state_change(EtherCATState::Op)
+        .change_state(EtherCATState::Op, STATE_CHANGE_TIMEOUT)
         .expect("Failed to go into OP");
-    loop {
-        match eth_handle.get_state() {
-            EtherCATState::Op => break,
-            _ => std::thread::sleep(Duration::from_millis(10)),
-        }
+
+    // Find devices Again, Now they will have their tx and rx offsets
+    let mut subdevices = eth_control.try_get_subdevices_vec_sync().unwrap();
+    // Find the Wago 750-354 couplers offsets
+    let (coupler_start_tx, coupler_start_rx) = {
+        let coupler_subdev = subdevices
+            .iter()
+            .find(|s| Wago750_354::identity().matches(s))
+            .expect("No Wago 750-354 coupler found on the bus");
+        (coupler_subdev.start_tx, coupler_subdev.start_rx)
+    };
+
+    // Since modules are part of the couplers PDI we need to convert the "modules" into a
+    // meta ethercat device first, so they can be handled like any other terminal
+    for module in &modules {
+        let device =
+            convert_module_to_meta_ethercat_device(module, coupler_start_tx, coupler_start_rx);
+        subdevices.push(device);
     }
 
-    // Re-fetch subdevices now that we're in Op — the PDO offsets (start_rx, end_rx, etc.)
-    // are only populated during the SafeOp transition, so the earlier snapshot had zeros.
-    let subdevices = eth_handle.try_get_subdevices_vec_sync().unwrap();
-    let coupler_subdev = subdevices
+    let wago750_531_sdev = subdevices
         .iter()
-        .find(|s| {
-            s.vendor == WAGO_750_354_IDENTITY_A.0 && s.product_id == WAGO_750_354_IDENTITY_A.1
-        })
-        .expect("No Wago 750-354 coupler found on the bus");
+        .find(|s| Wago750_531::identity().matches(s))
+        .expect("No WAGO_750_531 found on the bus");
 
-    // Main loop: cycle through the 4 digital outputs
+    // Cycle through the 4 digital outputs
     let port_count = 4;
+    let mut wago750_531 = Wago750_531::new();
     for iter in 0.. {
-        {
-            let slot_dev = coupler.slot_devices[0]
-                .as_mut()
-                .expect("No device in slot 0");
-            let wago750_531 = slot_dev
-                .as_any_mut()
-                .downcast_mut::<Wago750_531>()
-                .expect("Slot 0 is not a Wago 750-531");
-            for i in 0..port_count {
-                wago750_531.set_output(i, iter % port_count == i);
-            }
+        for i in 0..port_count {
+            wago750_531.set_output(i, iter % port_count == i);
         }
-
-        // Write outputs to the EtherCAT bus
-        // The coupler's output() delegates to all slot devices
-        if let Some(outputs) = eth_handle.write_outputs() {
-            let subdevice_outputs = &mut outputs[coupler_subdev.start_rx..coupler_subdev.end_rx];
-            coupler
-                .output(BitSlice::<u8, Lsb0>::from_slice_mut(subdevice_outputs))
+        if let Some(outputs) = eth_control.write_outputs() {
+            let subdevice_outputs = &mut outputs.view_bits_mut::<Lsb0>()
+                [wago750_531_sdev.start_rx..wago750_531_sdev.end_rx];
+            wago750_531
+                .output(subdevice_outputs)
                 .expect("Failed to write Rx PDO");
         }
-
-        eth_handle.send_outputs();
+        eth_control.send_outputs();
         std::thread::sleep(Duration::from_millis(500));
     }
 }

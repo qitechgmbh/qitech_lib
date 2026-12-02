@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - main
+      - staging
   pull_request:
     branches:
       - main
+      - staging
 
 env:
   CARGO_TERM_COLOR: always
@@ -50,7 +52,7 @@ jobs:
       - name: Build
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo build --verbose
+        run: cargo build --workspace --all-targets --all-features --verbose
 
   format:
     runs-on: ubuntu-latest
