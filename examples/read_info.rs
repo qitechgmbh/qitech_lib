@@ -44,7 +44,7 @@ fn main() {
 
     eth_control
         .change_state(EtherCATState::Op, Duration::from_secs(5))
-        .expect("Failed to go into PreOp");
+        .expect("Failed to go into Op");
 
     let mut subdevices = eth_control
         .try_get_subdevices_vec_sync()

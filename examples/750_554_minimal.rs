@@ -1,4 +1,4 @@
-use bitvec::{view::BitView};
+use bitvec::{order::Lsb0, view::BitView};
 use qitech_lib_ethercat_hal::{
     EtherCATState, convert_module_to_meta_ethercat_device, init_ethercat,
     io::analog_output::AnalogCurrentOutputDevice,
@@ -42,7 +42,9 @@ fn main() {
 
     // Since modules are part of the couplers PDI we need to convert the "modules" into a
     // meta ethercat device first, so they can be handled like any other terminal
-    let modules_as_subs: Vec<_> = modules.iter().map(|module| {
+    let modules_as_subs: Vec<_> = modules
+        .iter()
+        .map(|module| {
             let coupler_start_tx = coupler_subdev.start_tx;
             let coupler_start_rx = coupler_subdev.start_rx;
 
@@ -59,7 +61,6 @@ fn main() {
     let step_count: u32 = 32;
     let mut wago750_554 = Wago750_554::new();
     for step in 0..=u32::MAX {
-
         let min = wago750_554.get_minimum_current();
         let max = wago750_554.get_maximum_current();
 
@@ -79,7 +80,8 @@ fn main() {
         wago750_554.set_current(1, current_inv);
 
         if let Some(outputs) = eth_control.write_outputs() {
-            let subdevice_outputs = &mut outputs.view_bits_mut()[wago750_554_sdev.start_rx..wago750_554_sdev.end_rx];
+            let subdevice_outputs = &mut outputs.view_bits_mut::<Lsb0>()
+                [wago750_554_sdev.start_rx..wago750_554_sdev.end_rx];
 
             wago750_554
                 .output(subdevice_outputs)
