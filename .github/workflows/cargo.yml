@@ -83,7 +83,7 @@ jobs:
       - *checkout
 
       - &nix-install
-        uses: nixbuild/nix-quick-install-action@v35
+        uses: nixbuild/nix-quick-install-action@v36
 
       - name: Cache Nix store
         uses: nix-community/cache-nix-action@v7
