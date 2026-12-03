@@ -28,10 +28,6 @@ pub struct Module {
     pub rx_size: usize,
 }
 
-/// Full CoE configuration of a device: device specific parameters plus the PDO assignment.
-///
-/// The config only selects which PDO structs are used, the SM assignment is derived from them
-/// (see [`SmConfiguration`]), so the written assignment always matches the decoded process image.
 pub trait Configuration {
     type TxPdo: TxPdo + SmConfiguration;
     type RxPdo: RxPdo + SmConfiguration;
