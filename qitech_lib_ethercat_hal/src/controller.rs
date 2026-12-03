@@ -10,8 +10,8 @@ use crate::ethercrab_impl::enable_dc_sync01;
 use crate::ethercrab_impl::sdo_read;
 use crate::ethercrab_impl::sdo_write;
 use crate::op_recovery::{
-    AL_CONTROL_OP, AL_CONTROL_SAFEOP_ACK, InspectDecision, OpRecoveryTracker, RecoveryAction,
-    RecoveryEvent,
+    AL_CONTROL_OP, AL_CONTROL_SAFEOP_ACK, InspectDecision, OpRecoveryConfig, OpRecoveryTracker,
+    RecoveryAction, RecoveryEvent,
 };
 use crate::{
     ChannelRequests, ChannelResponse, Consumer, ETHERCAT_TX_RX_SIZE, EtherCATState, MAX_SUBDEVICES,
@@ -53,420 +53,29 @@ enum PreopResult {
     PreopPdiDc(PreopPdiDcGroup),
 }
 
-const HEALTH_SUMMARY_INTERVAL_CYCLES: u64 = 300_000;
-const ESC_REG_RX_ERROR_COUNTERS: u16 = 0x0300;
-const ESC_REG_LOST_LINK_COUNTERS: u16 = 0x0310;
-const ESC_DIAG_FPRD_TIMEOUT: Duration = Duration::from_millis(2);
+const DC_STATIC_SYNC_MIN_SAMPLES: u32 = 8;
+const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+const SAFEOP_DC_WARMUP_CYCLES: u32 = 100;
+const OP_RAMP_RECOVERY_START_CYCLE: u32 = 500;
+const OP_MASK_STALE_THRESHOLD: Duration = Duration::from_millis(100);
+
+fn compute_subdevice_op_mask(states: &[ethercrab::SubDeviceState], addresses: &[u16]) -> u32 {
+    let mut mask = 0u32;
+    for (&state, &addr) in states.iter().zip(addresses.iter()) {
+        if state == ethercrab::SubDeviceState::Op
+            && let Some(bit) = crate::subdevice_op_bit(addr)
+        {
+            mask |= bit;
+        }
+    }
+    mask
+}
 
 #[derive(Default)]
 struct DcFramePiState {
     integral: i64,
     error: i64,
     delta: i64,
-}
-
-#[derive(Default)]
-struct OpHealthWindow {
-    window_cycles: u64,
-    sum_cycle_time_us: u64,
-    max_cycle_time_us: u64,
-    total_tx_rx_failures: u64,
-    failure_bursts: u32,
-    max_burst_failures: u32,
-    max_burst_ms: u64,
-    op_drop_episodes: u32,
-    op_recoveries: u32,
-}
-
-impl OpHealthWindow {
-    fn record_cycle(&mut self, elapsed_us: u64) {
-        self.window_cycles = self.window_cycles.saturating_add(1);
-        self.sum_cycle_time_us = self.sum_cycle_time_us.saturating_add(elapsed_us);
-        self.max_cycle_time_us = self.max_cycle_time_us.max(elapsed_us);
-    }
-
-    fn avg_cycle_time_us(&self) -> u64 {
-        self.sum_cycle_time_us
-            .checked_div(self.window_cycles)
-            .unwrap_or(0)
-    }
-}
-
-/// Computes an ESC watchdog timeout in microseconds from `0x0400` (WatchdogDivider)
-/// and `0x0410`/`0x0420` (PDI/SM Watchdog ticks) per ETG1000.4 (25 MHz base clock).
-fn esc_watchdog_timeout_us(divider: u16, ticks: u16) -> u64 {
-    if ticks == 0 {
-        return 0;
-    }
-    let tick_ns = (u64::from(divider) + 2) * 40;
-    (u64::from(ticks) * tick_ns) / 1000
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum EscInventoryStep {
-    #[default]
-    DlStatus,
-    WatchdogDivider,
-    PdiWatchdog,
-    SmWatchdog,
-    DcSyncActive,
-    DcSync0CycleTime,
-    RxErrors,
-    LostLink,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct EscInventorySample {
-    dl_status: Option<u16>,
-    wd_divider: Option<u16>,
-    pdi_wd_ticks: Option<u16>,
-    sm_wd_ticks: Option<u16>,
-    dc_sync_active: Option<u8>,
-    dc_sync0_cycle_ns: Option<u32>,
-    rx_err: Option<[u8; 8]>,
-    lost_link: Option<[u8; 4]>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EscStepOutcome {
-    Continue,
-    Completed(EscInventorySample),
-    Aborted,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct EscInventoryScanner {
-    subdevice_index: usize,
-    step: EscInventoryStep,
-    sample: EscInventorySample,
-}
-
-impl EscInventoryScanner {
-    fn has_remaining(&self, device_count: usize) -> bool {
-        self.subdevice_index < device_count
-    }
-
-    fn finish_subdevice(&mut self) {
-        self.step = EscInventoryStep::DlStatus;
-        self.sample = EscInventorySample::default();
-        self.subdevice_index = self.subdevice_index.saturating_add(1);
-    }
-
-    fn apply_dl_status(&mut self, res: Result<u16, ()>) -> EscStepOutcome {
-        match res {
-            Ok(val) => {
-                self.sample.dl_status = Some(val);
-                self.step = EscInventoryStep::WatchdogDivider;
-                EscStepOutcome::Continue
-            }
-            Err(()) => {
-                self.finish_subdevice();
-                EscStepOutcome::Aborted
-            }
-        }
-    }
-
-    fn advance_non_dl_step(
-        &mut self,
-        timed_out: bool,
-        next: Option<EscInventoryStep>,
-    ) -> EscStepOutcome {
-        if timed_out {
-            self.finish_subdevice();
-            return EscStepOutcome::Aborted;
-        }
-        match next {
-            Some(next_step) => {
-                self.step = next_step;
-                EscStepOutcome::Continue
-            }
-            None => {
-                let completed = self.sample;
-                self.finish_subdevice();
-                EscStepOutcome::Completed(completed)
-            }
-        }
-    }
-
-    async fn step(&mut self, group: &OpGroup, maindevice: &MainDevice<'_>, timeout: Duration) {
-        let Some(subdevice) = group.iter(maindevice).nth(self.subdevice_index) else {
-            self.subdevice_index = usize::MAX;
-            return;
-        };
-        let index = self.subdevice_index;
-        let addr = subdevice.configured_address();
-        let name = subdevice.name();
-        let ident = subdevice.identity();
-        let failed_step = self.step;
-
-        let outcome = match self.step {
-            EscInventoryStep::DlStatus => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, RegisterAddress::DlStatus.into())
-                        .receive::<u16>(maindevice),
-                    timeout,
-                )
-                .await
-                .map_err(|_| ());
-                self.apply_dl_status(res)
-            }
-            EscInventoryStep::WatchdogDivider => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, RegisterAddress::WatchdogDivider.into())
-                        .receive::<u16>(maindevice),
-                    timeout,
-                )
-                .await;
-                self.sample.wd_divider = res.as_ref().ok().copied();
-                self.advance_non_dl_step(
-                    matches!(res, Err(ethercrab::error::Error::Timeout(_))),
-                    Some(EscInventoryStep::PdiWatchdog),
-                )
-            }
-            EscInventoryStep::PdiWatchdog => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, RegisterAddress::PdiWatchdog.into())
-                        .receive::<u16>(maindevice),
-                    timeout,
-                )
-                .await;
-                self.sample.pdi_wd_ticks = res.as_ref().ok().copied();
-                self.advance_non_dl_step(
-                    matches!(res, Err(ethercrab::error::Error::Timeout(_))),
-                    Some(EscInventoryStep::SmWatchdog),
-                )
-            }
-            EscInventoryStep::SmWatchdog => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, RegisterAddress::SyncManagerWatchdog.into())
-                        .receive::<u16>(maindevice),
-                    timeout,
-                )
-                .await;
-                self.sample.sm_wd_ticks = res.as_ref().ok().copied();
-                self.advance_non_dl_step(
-                    matches!(res, Err(ethercrab::error::Error::Timeout(_))),
-                    Some(EscInventoryStep::DcSyncActive),
-                )
-            }
-            EscInventoryStep::DcSyncActive => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, RegisterAddress::DcSyncActive.into())
-                        .receive::<u8>(maindevice),
-                    timeout,
-                )
-                .await;
-                self.sample.dc_sync_active = res.as_ref().ok().copied();
-                self.advance_non_dl_step(
-                    matches!(res, Err(ethercrab::error::Error::Timeout(_))),
-                    Some(EscInventoryStep::DcSync0CycleTime),
-                )
-            }
-            EscInventoryStep::DcSync0CycleTime => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, RegisterAddress::DcSync0CycleTime.into())
-                        .receive::<u32>(maindevice),
-                    timeout,
-                )
-                .await;
-                self.sample.dc_sync0_cycle_ns = res.as_ref().ok().copied();
-                self.advance_non_dl_step(
-                    matches!(res, Err(ethercrab::error::Error::Timeout(_))),
-                    Some(EscInventoryStep::RxErrors),
-                )
-            }
-            EscInventoryStep::RxErrors => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, ESC_REG_RX_ERROR_COUNTERS).receive::<u64>(maindevice),
-                    timeout,
-                )
-                .await;
-                self.sample.rx_err = res.as_ref().ok().copied().map(u64::to_le_bytes);
-                self.advance_non_dl_step(
-                    matches!(res, Err(ethercrab::error::Error::Timeout(_))),
-                    Some(EscInventoryStep::LostLink),
-                )
-            }
-            EscInventoryStep::LostLink => {
-                let res = with_op_timeout(
-                    Command::fprd(addr, ESC_REG_LOST_LINK_COUNTERS).receive::<u32>(maindevice),
-                    timeout,
-                )
-                .await;
-                self.sample.lost_link = res.as_ref().ok().copied().map(u32::to_le_bytes);
-                self.advance_non_dl_step(
-                    matches!(res, Err(ethercrab::error::Error::Timeout(_))),
-                    None,
-                )
-            }
-        };
-
-        match outcome {
-            EscStepOutcome::Continue => {}
-            EscStepOutcome::Aborted => {
-                tracing::warn!(
-                    subdevice_index = index,
-                    device_address = format_args!("{addr:#06x}"),
-                    name,
-                    step = ?failed_step,
-                    "ethercat subdevice ESC inventory read failed; skipping subdevice"
-                );
-            }
-            EscStepOutcome::Completed(sample) => {
-                let sm_wd_us = sample
-                    .wd_divider
-                    .zip(sample.sm_wd_ticks)
-                    .map(|(div, ticks)| esc_watchdog_timeout_us(div, ticks));
-                let pdi_wd_us = sample
-                    .wd_divider
-                    .zip(sample.pdi_wd_ticks)
-                    .map(|(div, ticks)| esc_watchdog_timeout_us(div, ticks));
-
-                tracing::info!(
-                    subdevice_index = index,
-                    device_address = format_args!("{addr:#06x}"),
-                    name,
-                    vendor_id = format_args!("{:#06x}", ident.vendor_id),
-                    product_id = format_args!("{:#010x}", ident.product_id),
-                    revision = format_args!("{:#010x}", ident.revision),
-                    dl_status = ?sample.dl_status,
-                    wd_divider = ?sample.wd_divider,
-                    pdi_wd_ticks = ?sample.pdi_wd_ticks,
-                    ?pdi_wd_us,
-                    sm_wd_ticks = ?sample.sm_wd_ticks,
-                    ?sm_wd_us,
-                    dc_sync_active = ?sample.dc_sync_active,
-                    dc_sync0_cycle_ns = ?sample.dc_sync0_cycle_ns,
-                    rx_err = ?sample.rx_err,
-                    lost_link = ?sample.lost_link,
-                    "ethercat subdevice ESC inventory"
-                );
-            }
-        }
-    }
-}
-
-fn should_read_al_status_code(al_status: Result<u16, ()>) -> bool {
-    let Ok(raw) = al_status else {
-        return false;
-    };
-    let (state, error_flag) = crate::op_recovery::decode_al_status(raw);
-    error_flag
-        || !matches!(
-            state,
-            Some(ethercrab::SubDeviceState::Op | ethercrab::SubDeviceState::SafeOp)
-        )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EscErrorReadStep {
-    DlStatus,
-    RxErrors,
-    LostLink,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PendingEscErrorRead {
-    addr: u16,
-    reason: &'static str,
-    step: EscErrorReadStep,
-    dl_status: Option<u16>,
-    rx_err: Option<[u8; 8]>,
-    lost_link: Option<[u8; 4]>,
-}
-
-impl PendingEscErrorRead {
-    fn new(addr: u16, reason: &'static str) -> Self {
-        Self {
-            addr,
-            reason,
-            step: EscErrorReadStep::DlStatus,
-            dl_status: None,
-            rx_err: None,
-            lost_link: None,
-        }
-    }
-
-    fn record_dl_status(&mut self, res: Result<u16, ()>) -> bool {
-        let Ok(val) = res else {
-            return false;
-        };
-        self.dl_status = Some(val);
-        self.step = EscErrorReadStep::RxErrors;
-        true
-    }
-
-    fn record_rx_err(&mut self, res: Result<[u8; 8], ()>) -> bool {
-        let Ok(val) = res else {
-            return false;
-        };
-        self.rx_err = Some(val);
-        self.step = EscErrorReadStep::LostLink;
-        true
-    }
-
-    fn record_lost_link(&mut self, res: Result<[u8; 4], ()>) -> Option<Self> {
-        let Ok(val) = res else {
-            return None;
-        };
-        self.lost_link = Some(val);
-        Some(*self)
-    }
-}
-
-async fn step_pending_esc_error_read(
-    pending: &mut Option<PendingEscErrorRead>,
-    maindevice: &MainDevice<'_>,
-    timeout: Duration,
-) {
-    let Some(mut req) = pending.take() else {
-        return;
-    };
-    match req.step {
-        EscErrorReadStep::DlStatus => {
-            let res = with_op_timeout(
-                Command::fprd(req.addr, RegisterAddress::DlStatus.into())
-                    .receive::<u16>(maindevice),
-                timeout,
-            )
-            .await
-            .map_err(|_| ());
-            if req.record_dl_status(res) {
-                *pending = Some(req);
-            }
-        }
-        EscErrorReadStep::RxErrors => {
-            let res = with_op_timeout(
-                Command::fprd(req.addr, ESC_REG_RX_ERROR_COUNTERS).receive::<u64>(maindevice),
-                timeout,
-            )
-            .await
-            .map(u64::to_le_bytes)
-            .map_err(|_| ());
-            if req.record_rx_err(res) {
-                *pending = Some(req);
-            }
-        }
-        EscErrorReadStep::LostLink => {
-            let res = with_op_timeout(
-                Command::fprd(req.addr, ESC_REG_LOST_LINK_COUNTERS).receive::<u32>(maindevice),
-                timeout,
-            )
-            .await
-            .map(u32::to_le_bytes)
-            .map_err(|_| ());
-            if let Some(done) = req.record_lost_link(res) {
-                tracing::warn!(
-                    device_address = format_args!("{:#06x}", done.addr),
-                    reason = done.reason,
-                    dl_status = ?done.dl_status,
-                    rx_err = ?done.rx_err,
-                    lost_link = ?done.lost_link,
-                    "ethercat subdevice ESC error counters snapshot"
-                );
-            }
-        }
-    }
 }
 
 fn setup_tx_rx_thread(
@@ -539,144 +148,90 @@ fn setup_tx_rx_thread(
     return (maindevice, tx_rx_thread);
 }
 
-/// Bounds a cyclic OP exchange without a Tokio runtime; dropping `fut` on expiry releases the PDU slot.
-async fn with_op_timeout<T, F>(fut: F, timeout: Duration) -> Result<T, ethercrab::error::Error>
-where
-    F: std::future::Future<Output = Result<T, ethercrab::error::Error>>,
-{
-    let fut = std::pin::pin!(fut);
-    let timer = std::pin::pin!(smol::Timer::after(timeout));
-    match futures::future::select(fut, timer).await {
-        futures::future::Either::Left((res, _)) => res,
-        futures::future::Either::Right((_, _)) => Err(ethercrab::error::Error::Timeout(
-            ethercrab::error::TimeoutError::Pdu,
-        )),
+fn log_inspect_decision(addr: u16, decision: InspectDecision) {
+    match decision {
+        InspectDecision::NeedsCode { .. } | InspectDecision::RetryLater => {}
+        InspectDecision::NeedsAck {
+            raw_al_status,
+            status_code,
+        } => {
+            tracing::warn!(
+                device_address = format_args!("{addr:#06x}"),
+                raw_al_status = format_args!("{raw_al_status:#06x}"),
+                ?status_code,
+                "subdevice left OP with error flag; acknowledging AL error"
+            );
+        }
+        InspectDecision::NeedsOpRequest { raw_al_status } => {
+            tracing::debug!(
+                device_address = format_args!("{addr:#06x}"),
+                raw_al_status = format_args!("{raw_al_status:#06x}"),
+                "subdevice in SafeOp without error flag; requesting OP"
+            );
+        }
+        InspectDecision::LockedOut {
+            state,
+            error_flag,
+            status_code,
+            reason,
+        } => {
+            tracing::error!(
+                device_address = format_args!("{addr:#06x}"),
+                ?state,
+                error_flag,
+                ?status_code,
+                reason,
+                "locking out OP recovery for subdevice"
+            );
+        }
+        InspectDecision::RetryReadFailure { inspect_failures } => {
+            if inspect_failures == 1 || inspect_failures % 10 == 0 {
+                tracing::warn!(
+                    device_address = format_args!("{addr:#06x}"),
+                    inspect_failures,
+                    "transient AL status register read failure during OP recovery inspect; retrying"
+                );
+            }
+        }
     }
-}
-
-fn track_op_drop(logged: &mut bool, all_op: bool) -> bool {
-    if !all_op && !*logged {
-        *logged = true;
-        true
-    } else if all_op {
-        *logged = false;
-        false
-    } else {
-        false
-    }
-}
-
-fn advance_stable_cycles(current: u32, ok: bool) -> u32 {
-    if ok { current.saturating_add(1) } else { 0 }
-}
-
-fn should_service_op_recovery(
-    has_active_work: bool,
-    stable_cycles: u32,
-    required_stable_cycles: u32,
-) -> bool {
-    has_active_work && stable_cycles >= required_stable_cycles
 }
 
 async fn service_op_recovery(
     tracker: &mut OpRecoveryTracker,
-    pending_esc_error_read: &mut Option<PendingEscErrorRead>,
     maindevice: &MainDevice<'_>,
     subdevice_addresses: &[u16],
-    op_pdu_timeout: Duration,
     now: Instant,
-) -> bool {
+) {
     let Some(action) = tracker.next_action(now) else {
-        return false;
+        return;
     };
 
     match action {
-        RecoveryAction::Inspect { index } => {
+        RecoveryAction::InspectStatus { index } => {
             let addr = subdevice_addresses[index];
-            let diag_timeout = op_pdu_timeout.min(ESC_DIAG_FPRD_TIMEOUT);
-            let status_res = with_op_timeout(
-                Command::fprd(addr, RegisterAddress::AlStatus.into()).receive::<u16>(maindevice),
-                diag_timeout,
-            )
-            .await
-            .map_err(|_| ());
-            let code_res = if should_read_al_status_code(status_res) {
-                with_op_timeout(
-                    Command::fprd(addr, RegisterAddress::AlStatusCode.into())
-                        .ignore_wkc()
-                        .receive::<AlStatusCode>(maindevice),
-                    diag_timeout,
-                )
+            let status_res = Command::fprd(addr, RegisterAddress::AlStatus.into())
+                .receive::<u16>(maindevice)
                 .await
-                .ok()
-            } else {
-                None
-            };
-
-            match tracker.on_inspect_result(index, status_res, code_res, Instant::now()) {
-                InspectDecision::NeedsAck {
-                    raw_al_status,
-                    status_code,
-                } => {
-                    if pending_esc_error_read.is_none() {
-                        *pending_esc_error_read =
-                            Some(PendingEscErrorRead::new(addr, "op_recovery_needs_ack"));
-                    }
-                    tracing::warn!(
-                        device_address = format_args!("{addr:#06x}"),
-                        raw_al_status = format_args!("{raw_al_status:#06x}"),
-                        ?status_code,
-                        "subdevice left OP with error flag; acknowledging AL error"
-                    );
-                }
-                InspectDecision::NeedsOpRequest { raw_al_status } => {
-                    tracing::info!(
-                        device_address = format_args!("{addr:#06x}"),
-                        raw_al_status = format_args!("{raw_al_status:#06x}"),
-                        "subdevice in SafeOp without error flag; requesting OP"
-                    );
-                }
-                InspectDecision::LockedOut {
-                    state,
-                    error_flag,
-                    status_code,
-                    reason,
-                } => {
-                    if status_res.is_ok() && pending_esc_error_read.is_none() {
-                        *pending_esc_error_read =
-                            Some(PendingEscErrorRead::new(addr, "op_recovery_locked_out"));
-                    }
-                    tracing::error!(
-                        device_address = format_args!("{addr:#06x}"),
-                        ?state,
-                        error_flag,
-                        ?status_code,
-                        reason,
-                        "locking out OP recovery for subdevice"
-                    );
-                }
-                InspectDecision::RetryReadFailure { inspect_failures } => {
-                    if inspect_failures == 1 || inspect_failures % 10 == 0 {
-                        tracing::warn!(
-                            device_address = format_args!("{addr:#06x}"),
-                            inspect_failures,
-                            "transient AL status register read failure during OP recovery inspect; retrying"
-                        );
-                    }
-                }
-                InspectDecision::RetryLater => {}
-            }
+                .map_err(|_| ());
+            let decision = tracker.on_inspect_status_result(index, status_res, Instant::now());
+            log_inspect_decision(addr, decision);
+        }
+        RecoveryAction::InspectCode { index } => {
+            let addr = subdevice_addresses[index];
+            let code_res = Command::fprd(addr, RegisterAddress::AlStatusCode.into())
+                .receive::<AlStatusCode>(maindevice)
+                .await
+                .ok();
+            let decision = tracker.on_inspect_code_result(index, code_res, Instant::now());
+            log_inspect_decision(addr, decision);
         }
         RecoveryAction::WriteAck { index } => {
             let addr = subdevice_addresses[index];
-            let res = with_op_timeout(
-                Command::fpwr(addr, RegisterAddress::AlControl.into())
-                    .send_receive::<u16>(maindevice, AL_CONTROL_SAFEOP_ACK),
-                op_pdu_timeout,
-            )
-            .await;
+            let res = Command::fpwr(addr, RegisterAddress::AlControl.into())
+                .send_receive::<u16>(maindevice, AL_CONTROL_SAFEOP_ACK)
+                .await;
             match &res {
-                Ok(_) => tracing::info!(
+                Ok(_) => tracing::debug!(
                     device_address = format_args!("{addr:#06x}"),
                     "acknowledged SafeOp error in AL Control"
                 ),
@@ -690,14 +245,11 @@ async fn service_op_recovery(
         }
         RecoveryAction::WriteOp { index } => {
             let addr = subdevice_addresses[index];
-            let res = with_op_timeout(
-                Command::fpwr(addr, RegisterAddress::AlControl.into())
-                    .send_receive::<u16>(maindevice, AL_CONTROL_OP),
-                op_pdu_timeout,
-            )
-            .await;
+            let res = Command::fpwr(addr, RegisterAddress::AlControl.into())
+                .send_receive::<u16>(maindevice, AL_CONTROL_OP)
+                .await;
             match &res {
-                Ok(_) => tracing::info!(
+                Ok(_) => tracing::debug!(
                     device_address = format_args!("{addr:#06x}"),
                     "requested OP transition in AL Control"
                 ),
@@ -710,30 +262,25 @@ async fn service_op_recovery(
             tracker.on_write_result(index, false, res.is_ok(), Instant::now());
         }
     }
-    true
 }
 
 /// Whether a failed `tx_rx_dc` may succeed on the next cycle. Errors `tx_rx_dc` can't
 /// transiently recover from (state transitions, SDO, EEPROM, socket death) remain fatal.
 fn is_retryable(error: &ethercrab::error::Error) -> bool {
     use ethercrab::error::{Error, PduError};
-    match error {
-        // Lost, late, truncated, or garbled reply during cable wiggle / transient bus glitch
-        Error::Timeout(_) | Error::Wire(_) | Error::Internal | Error::WorkingCounter { .. } => true,
-        Error::Pdu(
-            PduError::Decode
-            | PduError::InvalidIndex(_)
-            | PduError::Validation(_)
-            | PduError::InvalidFrameState
-            | PduError::SwapState
-            | PduError::TooLong
-            | PduError::CreateFrame
-            | PduError::Ethernet,
-        ) => true,
-        // SendFrame, ReceiveFrame and PartialSend end the TX/RX task instead of reaching
-        // tx_rx_dc, so they show up as the TX/RX thread exiting
-        _ => false,
-    }
+    matches!(
+        error,
+        Error::Timeout(_)
+            | Error::Wire(_)
+            | Error::WorkingCounter { .. }
+            | Error::Pdu(
+                PduError::Decode
+                    | PduError::InvalidIndex(_)
+                    | PduError::Validation(_)
+                    | PduError::InvalidFrameState
+                    | PduError::SwapState
+            )
+    )
 }
 
 fn should_abort_op_cycle(
@@ -894,55 +441,102 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-fn dc_static_sync(
-    main_device: &MainDevice<'_>,
-    group_preop_pdi: PreopPdiNoDcGroup,
-    cycle_time: u64,
-    spinner: SpinSleeper,
-) -> PreopPdiNoDcGroup {
-    let rt = get_async_runtime();
-    let mut now = Instant::now();
-    let mut averages = Vec::new();
-    for _ in 0..group_preop_pdi.len() {
-        averages.push(ExponentialMovingAverage::new(64).expect("Should never fail"));
-    }
+impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
+    fn dc_static_sync(
+        &mut self,
+        main_device: &MainDevice<'_>,
+        group_preop_pdi: PreopPdiNoDcGroup,
+        cycle_time: u64,
+        spinner: SpinSleeper,
+    ) -> Result<PreopPdiNoDcGroup, EthercatErr> {
+        let rt = get_async_runtime();
+        let started = Instant::now();
+        let mut sample_window = Instant::now();
+        let mut valid_samples: u32 = 0;
+        let mut last_max_deviation: u32 = u32::MAX;
+        let mut cycle_had_error = false;
+        let dc_device_count = group_preop_pdi
+            .iter(main_device)
+            .filter(|s| s.dc_support() != ethercrab::DcSupport::None)
+            .count();
+        let mut averages = Vec::with_capacity(group_preop_pdi.len());
+        for _ in 0..group_preop_pdi.len() {
+            averages.push(ExponentialMovingAverage::new(64).expect("Should never fail"));
+        }
 
-    loop {
-        let deadline = Instant::now() + Duration::from_micros(cycle_time);
-        let _res = rt.block_on(group_preop_pdi.tx_rx_sync_system_time(main_device));
-        if now.elapsed() >= Duration::from_millis(25) {
-            now = Instant::now();
-            let mut max_deviation = 0;
-            for (s1, ema) in group_preop_pdi.iter(&main_device).zip(averages.iter_mut()) {
-                let diff = match rt
-                    .block_on(s1.register_read::<u32>(RegisterAddress::DcSystemTimeDifference))
-                {
-                    Ok(value) => {
-                        let flag = 0b1u32 << 31;
-                        if value >= flag {
-                            // Strip off negative flag bit and negate value as normal
-                            -((value & !flag) as i32)
-                        } else {
-                            value as i32
+        loop {
+            if let Some(reason) = self.take_tx_rx_thread_exit() {
+                return Err(EthercatErr::TxRxThreadExited(reason));
+            }
+            if started.elapsed() >= DC_STATIC_SYNC_TIMEOUT {
+                return rt.block_on(self.record(
+                    EtherCATTransition::ConfigureDcSync,
+                    main_device,
+                    started,
+                    Err::<PreopPdiNoDcGroup, _>(format!(
+                        "dc_static_sync timed out after {}s (valid_samples={valid_samples}, last_max_deviation={last_max_deviation})",
+                        DC_STATIC_SYNC_TIMEOUT.as_secs()
+                    )),
+                ));
+            }
+
+            let deadline = Instant::now() + Duration::from_micros(cycle_time);
+            if rt
+                .block_on(group_preop_pdi.tx_rx_sync_system_time(main_device))
+                .is_err()
+            {
+                cycle_had_error = true;
+            }
+            if sample_window.elapsed() >= Duration::from_millis(25) {
+                sample_window = Instant::now();
+                if cycle_had_error {
+                    cycle_had_error = false;
+                    spinner.sleep_until(deadline);
+                    continue;
+                }
+
+                let mut max_deviation: u32 = 0;
+                let mut valid_dc_devices: usize = 0;
+                let mut had_read_error = false;
+                for (s1, ema) in group_preop_pdi.iter(main_device).zip(averages.iter_mut()) {
+                    if s1.dc_support() == ethercrab::DcSupport::None {
+                        continue;
+                    }
+                    match rt
+                        .block_on(s1.register_read::<u32>(RegisterAddress::DcSystemTimeDifference))
+                    {
+                        Ok(value) => {
+                            let flag = 0b1u32 << 31;
+                            let diff = if value >= flag {
+                                -((value & !flag) as i32)
+                            } else {
+                                value as i32
+                            };
+                            valid_dc_devices += 1;
+                            let ema_next = ema.next(diff as f64);
+                            max_deviation = max_deviation.max(ema_next.abs() as u32);
+                        }
+                        Err(_) => {
+                            had_read_error = true;
                         }
                     }
-                    Err(ethercrab::error::Error::WorkingCounter { .. }) => 0,
-                    Err(_e) => 0,
-                };
+                }
 
-                let ema_next = ema.next(diff as f64);
-                max_deviation = max_deviation.max(ema_next.abs() as u32);
+                if !had_read_error && valid_dc_devices == dc_device_count {
+                    valid_samples = valid_samples.saturating_add(1);
+                    last_max_deviation = max_deviation;
+                    if valid_samples >= DC_STATIC_SYNC_MIN_SAMPLES
+                        && (dc_device_count == 0 || max_deviation < 300)
+                    {
+                        break;
+                    }
+                }
             }
-            if max_deviation < 300 {
-                break;
-            }
+            spinner.sleep_until(deadline);
         }
-        spinner.sleep_until(deadline);
+        Ok(group_preop_pdi)
     }
-    return group_preop_pdi;
-}
 
-impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     // Why the TX/RX thread stopped, if it has. Joins it, so this returns the reason once.
     fn take_tx_rx_thread_exit(&mut self) -> Option<String> {
         if !self.tx_rx_thread.as_ref()?.is_finished() {
@@ -1002,12 +596,12 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             group.into_pre_op_pdi(maindevice),
         ))?;
 
-        group_preop_pdi = dc_static_sync(
+        group_preop_pdi = self.dc_static_sync(
             maindevice,
             group_preop_pdi,
             self.current_config.target_cycle_time_us as u64,
             spinner,
-        );
+        )?;
 
         // A bad DC config shows up as InvalidDcSyncConfiguration (0x0030).
         let group_preop_pdi_dc = rt.block_on(self.transition(
@@ -1027,11 +621,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     }
 
     fn handle_preop_pdi(
-        &self,
+        &mut self,
         group_opt: Option<PreopPdiDcGroup>,
         maindevice: &MainDevice<'_>,
         spinner: SpinSleeper,
-    ) -> Result<OpGroup, EthercatErr> {
+    ) -> Result<(OpGroup, DcFramePiState), EthercatErr> {
         let rt = get_async_runtime();
         let group = group_opt.unwrap();
         // Needs to run atleast once
@@ -1047,45 +641,86 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             group.into_safe_op(maindevice),
         ))?;
 
-        // Apply the same logic here
-        let now = Instant::now();
-        let res = rt.block_on(self.guard(
-            EtherCATTransition::TxRx(EtherCATState::PreopPdi),
-            maindevice,
-            group.tx_rx_dc(maindevice),
-        ))?;
+        // Apply RT scheduling and memory locking before SafeOp DC warmup and request_into_op
+        // so mlockall does not stall the loop during the OP ramp.
+        self.apply_op_optimizations()?;
 
-        let is_all_safe = res.is_in_state(ethercrab::SubDeviceState::SafeOp);
-        if !is_all_safe {
-            spinner.sleep_until(now + res.extra.next_cycle_wait);
+        let mut dc_pi_state = DcFramePiState::default();
+        let cycle_time_ns = self.current_config.target_cycle_time_us as i64 * 1000;
+        let warmup_started = Instant::now();
+        let mut warmup_failures: u32 = 0;
+        let mut is_all_safe = false;
+
+        for _ in 0..SAFEOP_DC_WARMUP_CYCLES {
+            let cycle_start = Instant::now();
+            match rt.block_on(group.tx_rx_dc(maindevice)) {
+                Ok(res) => {
+                    warmup_failures = 0;
+                    is_all_safe = res.is_in_state(ethercrab::SubDeviceState::SafeOp);
+                    self.calc_frame_timing(
+                        cycle_start,
+                        &res.extra,
+                        &mut dc_pi_state,
+                        cycle_time_ns,
+                    );
+                    spinner.sleep_until(self.next_cycle);
+                }
+                Err(err) => {
+                    if let Some(reason) = self.take_tx_rx_thread_exit() {
+                        return Err(EthercatErr::TxRxThreadExited(reason));
+                    }
+                    warmup_failures = warmup_failures.saturating_add(1);
+                    if is_retryable(&err) && warmup_failures <= 10 {
+                        self.next_cycle = cycle_start + Duration::from_nanos(cycle_time_ns as u64);
+                        spinner.sleep_until(self.next_cycle);
+                        continue;
+                    }
+                    rt.block_on(self.record(
+                        EtherCATTransition::TxRx(EtherCATState::PreopPdi),
+                        maindevice,
+                        cycle_start,
+                        Err::<(), _>(err),
+                    ))?;
+                }
+            }
         }
 
-        if is_all_safe {
-            let mut rx_offset = 0;
-            let mut tx_offset = 0;
-            let mut subdevice_guard = get_async_runtime().block_on(self.subdevices.lock());
-            for (i, subdevice) in group.iter(maindevice).enumerate() {
-                let length_tx = subdevice.io_raw().inputs().len() * 8;
-                let length_rx = subdevice.io_raw().outputs().len() * 8;
+        if !is_all_safe {
+            return rt.block_on(self.record(
+                EtherCATTransition::PreOpPdiToSafeOp,
+                maindevice,
+                warmup_started,
+                Err::<(OpGroup, DcFramePiState), _>(
+                    "not all subdevices remained in SafeOp after DC warmup",
+                ),
+            ));
+        }
 
-                subdevice_guard[i].start_tx = tx_offset;
-                subdevice_guard[i].end_tx = tx_offset + length_tx;
+        let mut rx_offset = 0;
+        let mut tx_offset = 0;
+        let mut subdevice_guard = rt.block_on(self.subdevices.lock());
+        for (i, subdevice) in group.iter(maindevice).enumerate() {
+            let length_tx = subdevice.io_raw().inputs().len() * 8;
+            let length_rx = subdevice.io_raw().outputs().len() * 8;
 
-                subdevice_guard[i].start_rx = rx_offset;
-                subdevice_guard[i].end_rx = rx_offset + length_rx;
+            subdevice_guard[i].start_tx = tx_offset;
+            subdevice_guard[i].end_tx = tx_offset + length_tx;
 
-                rx_offset += length_rx;
-                tx_offset += length_tx;
-            }
-        };
+            subdevice_guard[i].start_rx = rx_offset;
+            subdevice_guard[i].end_rx = rx_offset + length_rx;
 
-        let group_op = rt.block_on(self.transition(
+            rx_offset += length_rx;
+            tx_offset += length_tx;
+        }
+        drop(subdevice_guard);
+
+        let group_op = rt.block_on(self.guard(
             EtherCATTransition::SafeOpToOpRequest,
             maindevice,
             group.request_into_op(maindevice),
         ))?;
         self.state.store(EtherCATState::Op.into(), Relaxed);
-        return Ok(group_op);
+        Ok((group_op, dc_pi_state))
     }
 
     fn calc_frame_timing(
@@ -1131,18 +766,19 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         group_opt: Option<OpGroup>,
         maindevice: &MainDevice<'_>,
         spinner: SpinSleeper,
+        mut dc_frame_pi_state: DcFramePiState,
     ) -> Result<(), EthercatErr> {
-        let mut dc_frame_pi_state = DcFramePiState::default();
         let mut is_all_op = false;
         let mut not_all_op_cycles: u32 = 0;
         let mut consecutive_failures: u32 = 0;
         let mut first_failure_at: Option<Instant> = None;
         let mut op_drop_logged = false;
         let mut op_lost_since: Option<Instant> = None;
+        let mut op_ramp_recovery = OpRecoveryTracker::new(OpRecoveryConfig {
+            window: Duration::from_secs(30),
+            ..self.current_config.op_recovery
+        });
         let mut op_recovery = OpRecoveryTracker::new(self.current_config.op_recovery);
-        let mut health = OpHealthWindow::default();
-        let mut esc_inventory = EscInventoryScanner::default();
-        let mut pending_esc_error_read: Option<PendingEscErrorRead> = None;
         let required_stable_cycles = self
             .current_config
             .op_recovery
@@ -1150,7 +786,6 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         let mut stable_tx_rx_cycles = required_stable_cycles;
         let ramp_started = Instant::now();
         let cycle_time_ns = self.current_config.target_cycle_time_us as i64 * 1000;
-        let op_pdu_timeout = self.current_config.op_pdu_timeout;
         let group = group_opt.unwrap();
 
         let mut subdevice_identities = [(0u32, 0u32); MAX_SUBDEVICES];
@@ -1167,16 +802,14 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         }
 
         loop {
-            // Instant::now() on Almost any modern linux pc compiles down to one instruction if pc is not older than 2006 or so
             let cycle_start = Instant::now();
-            let response = match with_op_timeout(group.tx_rx_dc(maindevice), op_pdu_timeout).await {
+            let response = match group.tx_rx_dc(maindevice).await {
                 Ok(response) => {
                     if consecutive_failures > 0 {
                         let outage_ms = first_failure_at
                             .map(|t| cycle_start.saturating_duration_since(t).as_millis() as u64)
                             .unwrap_or(0);
-                        health.max_burst_ms = health.max_burst_ms.max(outage_ms);
-                        tracing::info!(
+                        tracing::debug!(
                             recovered_after_failures = consecutive_failures,
                             outage_ms,
                             all_op = response.all_op(),
@@ -1186,21 +819,20 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                         consecutive_failures = 0;
                         first_failure_at = None;
                     }
-                    stable_tx_rx_cycles = advance_stable_cycles(stable_tx_rx_cycles, true);
+                    stable_tx_rx_cycles = stable_tx_rx_cycles.saturating_add(1);
                     response
                 }
                 Err(error) => {
                     if consecutive_failures == 0 {
                         first_failure_at = Some(cycle_start);
-                        health.failure_bursts = health.failure_bursts.saturating_add(1);
                     }
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let failure_duration = first_failure_at.map_or(Duration::ZERO, |t| t.elapsed());
-                    health.total_tx_rx_failures = health.total_tx_rx_failures.saturating_add(1);
-                    health.max_burst_failures = health.max_burst_failures.max(consecutive_failures);
-                    health.max_burst_ms =
-                        health.max_burst_ms.max(failure_duration.as_millis() as u64);
-                    stable_tx_rx_cycles = advance_stable_cycles(stable_tx_rx_cycles, false);
+                    stable_tx_rx_cycles = 0;
+                    if failure_duration >= OP_MASK_STALE_THRESHOLD || consecutive_failures >= 2 {
+                        self.subdevice_op_mask.store(0, Relaxed);
+                        self.all_subdevices_operational.store(false, Relaxed);
+                    }
                     // The client may have dropped its handle, which is no reason to stop,
                     // so send results are ignored below.
 
@@ -1254,7 +886,6 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     spinner.sleep_until(self.next_cycle);
                     let elapsed_us = cycle_start.elapsed().as_micros() as u64;
                     self.cycle_time_us.store(elapsed_us, Relaxed);
-                    health.record_cycle(elapsed_us);
                     self.increment_cycle();
                     continue;
                 }
@@ -1269,39 +900,59 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
             if !is_all_op {
                 if response.all_op() {
+                    let op_mask = compute_subdevice_op_mask(
+                        &response.subdevice_states,
+                        &subdevice_addresses[..group_device_count],
+                    );
                     let mut subdevice_guard = self.subdevices.lock().await;
                     for i in 0..self.subdevice_count.load(Relaxed) {
                         subdevice_guard[i as usize].initialized = true;
                     }
+                    self.subdevice_op_mask.store(op_mask, Relaxed);
                     self.all_subdevices_operational.store(true, Relaxed);
                     drop(subdevice_guard);
                     not_all_op_cycles = 0;
                     is_all_op = true;
-                    tracing::info!(
-                        subdevice_count = group_device_count,
-                        target_cycle_time_us = self.current_config.target_cycle_time_us,
-                        tx_rx_config = ?self.current_config.tx_rx_config,
-                        rt_optimizations = self.current_config.realtime_optimizations.is_some(),
-                        pdu_timeout_ms = self.current_config.pdu_timeout.as_millis() as u64,
-                        op_pdu_timeout_ms = self.current_config.op_pdu_timeout.as_millis() as u64,
-                        max_consecutive_tx_rx_failures =
-                            self.current_config.max_consecutive_tx_rx_failures,
-                        max_consecutive_failure_duration_ms = self
-                            .current_config
-                            .max_consecutive_failure_duration
-                            .map(|d| d.as_millis() as u64),
-                        op_recovery_enabled = self.current_config.op_recovery.enabled,
-                        op_recovery_max_attempts = self.current_config.op_recovery.max_attempts,
-                        op_recovery_max_inspect_retries =
-                            self.current_config.op_recovery.max_inspect_retries,
-                        op_recovery_stable_cycles =
-                            self.current_config.op_recovery.stable_cycles_before_recovery,
-                        "EtherCAT master reached all-OP"
-                    );
                     if let Some(response_channel) = self.pending_state_change.take() {
                         send_response(response_channel, ChannelResponse::ChangeState(Ok(())));
                     }
                 } else {
+                    if not_all_op_cycles >= OP_RAMP_RECOVERY_START_CYCLE {
+                        op_ramp_recovery.observe_states(
+                            &response.subdevice_states,
+                            &subdevice_identities[..group_device_count],
+                            cycle_start,
+                        );
+                        while let Some(event) = op_ramp_recovery.take_event() {
+                            if let RecoveryEvent::Recovered {
+                                index,
+                                attempts_in_window,
+                                downtime,
+                                last_status_code,
+                            } = event
+                            {
+                                let addr = subdevice_addresses[index];
+                                tracing::debug!(
+                                    device_address = format_args!("{addr:#06x}"),
+                                    attempts_in_window,
+                                    downtime_ms = downtime.as_millis() as u64,
+                                    ?last_status_code,
+                                    "subdevice recovered to OP during startup ramp"
+                                );
+                            }
+                        }
+                        if op_ramp_recovery.has_active_work()
+                            && stable_tx_rx_cycles >= required_stable_cycles
+                        {
+                            service_op_recovery(
+                                &mut op_ramp_recovery,
+                                maindevice,
+                                &subdevice_addresses[..group_device_count],
+                                cycle_start,
+                            )
+                            .await;
+                        }
+                    }
                     spinner.sleep_until(self.next_cycle);
                     self.cycle_time_us
                         .store(cycle_start.elapsed().as_micros() as u64, Relaxed);
@@ -1324,20 +975,31 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             }
 
             let all_op = response.all_op();
-            if track_op_drop(&mut op_drop_logged, all_op) {
+            let op_mask = compute_subdevice_op_mask(
+                &response.subdevice_states,
+                &subdevice_addresses[..group_device_count],
+            );
+            self.all_subdevices_operational.store(all_op, Relaxed);
+            self.subdevice_op_mask.store(op_mask, Relaxed);
+
+            if !all_op && !op_drop_logged {
+                op_drop_logged = true;
                 op_lost_since = Some(cycle_start);
-                health.op_drop_episodes = health.op_drop_episodes.saturating_add(1);
                 tracing::error!(
                     states = ?response.subdevice_states,
                     "one or more EtherCAT subdevices left OP during cyclic exchange"
                 );
-            } else if all_op && let Some(since) = op_lost_since.take() {
-                tracing::info!(
-                    not_all_op_ms = cycle_start.saturating_duration_since(since).as_millis() as u64,
-                    "all EtherCAT subdevices back in OP"
-                );
+            } else if all_op {
+                op_drop_logged = false;
+                if let Some(since) = op_lost_since.take() {
+                    tracing::debug!(
+                        not_all_op_ms =
+                            cycle_start.saturating_duration_since(since).as_millis() as u64,
+                        "all EtherCAT subdevices back in OP"
+                    );
+                }
             }
-            if !all_op || op_recovery.has_active_work() {
+            if !all_op || op_recovery.has_non_idle_slots() {
                 op_recovery.observe_states(
                     &response.subdevice_states,
                     &subdevice_identities[..group_device_count],
@@ -1351,9 +1013,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                             downtime,
                             last_status_code,
                         } => {
-                            health.op_recoveries = health.op_recoveries.saturating_add(1);
                             let addr = subdevice_addresses[index];
-                            tracing::info!(
+                            tracing::debug!(
                                 device_address = format_args!("{addr:#06x}"),
                                 attempts_in_window,
                                 downtime_ms = downtime.as_millis() as u64,
@@ -1403,35 +1064,14 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             // Inside the window already reserved for the client side, so a
             // register read costs the cycle nothing it was going to use.
             self.service_diagnostic_request(maindevice).await;
-            let did_recovery_io = if should_service_op_recovery(
-                op_recovery.has_active_work(),
-                stable_tx_rx_cycles,
-                required_stable_cycles,
-            ) {
+            if op_recovery.has_active_work() && stable_tx_rx_cycles >= required_stable_cycles {
                 service_op_recovery(
                     &mut op_recovery,
-                    &mut pending_esc_error_read,
                     maindevice,
                     &subdevice_addresses[..group_device_count],
-                    op_pdu_timeout,
                     cycle_start,
                 )
-                .await
-            } else {
-                false
-            };
-            if !did_recovery_io && stable_tx_rx_cycles >= required_stable_cycles {
-                let diag_timeout = op_pdu_timeout.min(ESC_DIAG_FPRD_TIMEOUT);
-                if pending_esc_error_read.is_some() {
-                    step_pending_esc_error_read(
-                        &mut pending_esc_error_read,
-                        maindevice,
-                        diag_timeout,
-                    )
-                    .await;
-                } else if all_op && esc_inventory.has_remaining(group_device_count) {
-                    esc_inventory.step(&group, maindevice, diag_timeout).await;
-                }
+                .await;
             }
 
             // This gives the client side time to look at the inputs and write outputs
@@ -1453,24 +1093,6 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             spinner.sleep_until(self.next_cycle);
             let elapsed_us = cycle_start.elapsed().as_micros() as u64;
             self.cycle_time_us.store(elapsed_us, Relaxed);
-            health.record_cycle(elapsed_us);
-            if health.window_cycles >= HEALTH_SUMMARY_INTERVAL_CYCLES {
-                tracing::info!(
-                    cycle = self.cycle.load(Relaxed),
-                    all_op,
-                    window_cycles = health.window_cycles,
-                    avg_cycle_time_us = health.avg_cycle_time_us(),
-                    max_cycle_time_us = health.max_cycle_time_us,
-                    total_tx_rx_failures = health.total_tx_rx_failures,
-                    failure_bursts = health.failure_bursts,
-                    max_burst_failures = health.max_burst_failures,
-                    max_burst_ms = health.max_burst_ms,
-                    op_drop_episodes = health.op_drop_episodes,
-                    op_recoveries = health.op_recoveries,
-                    "ethercat 5m health summary"
-                );
-                health = OpHealthWindow::default();
-            }
             self.increment_cycle();
             self.inputs_ready.store(false, Relaxed);
         }
@@ -1486,11 +1108,17 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 let message = panic_message(payload.as_ref());
                 tracing::error!("EtherCAT state machine panicked: {message}");
                 self.all_subdevices_operational.store(false, Relaxed);
+                self.subdevice_op_mask.store(0, Relaxed);
                 self.inputs_ready.store(false, Relaxed);
                 self.state.store(EtherCATState::NoInterface.into(), Relaxed);
                 Err(EthercatErr::Panicked(message))
             }
         };
+        if result.is_err() {
+            self.all_subdevices_operational.store(false, Relaxed);
+            self.subdevice_op_mask.store(0, Relaxed);
+            self.inputs_ready.store(false, Relaxed);
+        }
         // The state machine only returns on failure, so tell a waiting state change why.
         if let (Err(err), Some(response_channel)) = (&result, self.pending_state_change.take()) {
             send_response(
@@ -1512,6 +1140,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN, ethercrab::DefaultLock, Op, HasDc>,
         > = None;
         let mut maindevice: Option<MainDevice> = None;
+        let mut dc_frame_pi_state = DcFramePiState::default();
         let spinner = SpinSleeper::new(200_000);
 
         loop {
@@ -1553,14 +1182,19 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     }
 
                     if self.interface.is_some() {
-                        let tx_rx_thread;
-                        (maindevice, tx_rx_thread) = setup_tx_rx_thread(
-                            self.interface.clone().expect("Should be some"),
-                            self.current_config.realtime_optimizations.clone(),
-                            self.current_config.tx_rx_config.clone(),
-                            self.current_config.pdu_timeout,
-                        );
-                        self.tx_rx_thread = Some(tx_rx_thread);
+                        if let Some(reason) = self.take_tx_rx_thread_exit() {
+                            return Err(EthercatErr::TxRxThreadExited(reason));
+                        }
+                        if maindevice.is_none() {
+                            let tx_rx_thread;
+                            (maindevice, tx_rx_thread) = setup_tx_rx_thread(
+                                self.interface.clone().expect("Should be some"),
+                                self.current_config.realtime_optimizations.clone(),
+                                self.current_config.tx_rx_config.clone(),
+                                self.current_config.pdu_timeout,
+                            );
+                            self.tx_rx_thread = Some(tx_rx_thread);
+                        }
                         let rt = get_async_runtime();
                         let maindev = maindevice.as_ref().unwrap();
 
@@ -1612,20 +1246,25 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     }
                 }
                 EtherCATState::PreopPdi => {
-                    group_op = Some(self.handle_preop_pdi(
+                    let (op_group, pi_state) = self.handle_preop_pdi(
                         group_preop_pdi_dc,
                         maindevice.as_ref().unwrap(),
                         spinner,
-                    )?);
+                    )?;
+                    group_op = Some(op_group);
+                    dc_frame_pi_state = pi_state;
                     group_preop_pdi_dc = None;
+                    continue;
                 }
 
                 EtherCATState::Op => {
                     let maindevice = maindevice.as_ref().unwrap();
-                    return futures::executor::block_on(async {
-                        self.apply_op_optimizations()?;
-                        return Ok(self.handle_op(group_op, maindevice, spinner).await?);
-                    });
+                    return futures::executor::block_on(self.handle_op(
+                        group_op,
+                        maindevice,
+                        spinner,
+                        dc_frame_pi_state,
+                    ));
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -1635,37 +1274,9 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        EscInventoryScanner, EscInventoryStep, EscStepOutcome, PendingEscErrorRead,
-        advance_stable_cycles, esc_watchdog_timeout_us, is_retryable, panic_message,
-        should_abort_op_cycle, should_read_al_status_code, should_service_op_recovery,
-        track_op_drop, with_op_timeout,
-    };
-    use std::future::Future;
+    use super::{compute_subdevice_op_mask, is_retryable, panic_message, should_abort_op_cycle};
     use std::panic::catch_unwind;
-    use std::pin::Pin;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::{Context, Poll};
-    use std::time::{Duration, Instant};
-
-    struct DropFlagFuture {
-        dropped: Arc<AtomicBool>,
-    }
-
-    impl Future for DropFlagFuture {
-        type Output = Result<(), ethercrab::error::Error>;
-
-        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
-            Poll::Pending
-        }
-    }
-
-    impl Drop for DropFlagFuture {
-        fn drop(&mut self) {
-            self.dropped.store(true, Ordering::Release);
-        }
-    }
+    use std::time::Duration;
 
     #[test]
     fn panic_message_reads_str_and_string_payloads() {
@@ -1680,88 +1291,22 @@ mod tests {
     }
 
     #[test]
-    fn op_timeout_returns_pdu_timeout_under_futures_block_on() {
-        futures::executor::block_on(async {
-            let started = Instant::now();
-            let res = with_op_timeout(
-                futures::future::pending::<Result<(), ethercrab::error::Error>>(),
-                Duration::from_millis(10),
-            )
-            .await;
-            assert!(matches!(
-                res,
-                Err(ethercrab::error::Error::Timeout(
-                    ethercrab::error::TimeoutError::Pdu
-                ))
-            ));
-            assert!(started.elapsed() < Duration::from_millis(250));
-        });
-    }
-
-    #[test]
-    fn op_timeout_returns_ok_and_propagates_inner_error() {
-        futures::executor::block_on(async {
-            let ok = with_op_timeout(
-                futures::future::ready(Ok::<_, ethercrab::error::Error>(42u32)),
-                Duration::from_millis(10),
-            )
-            .await;
-            assert_eq!(ok.unwrap(), 42);
-
-            let err = with_op_timeout(
-                futures::future::ready(Err::<u32, _>(ethercrab::error::Error::StateTransition)),
-                Duration::from_millis(10),
-            )
-            .await;
-            assert!(matches!(err, Err(ethercrab::error::Error::StateTransition)));
-        });
-    }
-
-    #[test]
-    fn op_timeout_drops_pending_future_on_expiry() {
-        futures::executor::block_on(async {
-            let dropped = Arc::new(AtomicBool::new(false));
-            let res = with_op_timeout(
-                DropFlagFuture {
-                    dropped: dropped.clone(),
-                },
-                Duration::from_millis(5),
-            )
-            .await;
-            assert!(matches!(
-                res,
-                Err(ethercrab::error::Error::Timeout(
-                    ethercrab::error::TimeoutError::Pdu
-                ))
-            ));
-            assert!(dropped.load(Ordering::Acquire));
-        });
-    }
-
-    #[test]
-    fn op_timeout_prefers_ready_future_over_zero_timer() {
-        futures::executor::block_on(async {
-            let res = with_op_timeout(
-                futures::future::ready(Ok::<_, ethercrab::error::Error>(7u8)),
-                Duration::ZERO,
-            )
-            .await;
-            assert_eq!(res.unwrap(), 7);
-        });
-    }
-
-    #[test]
-    fn op_timeout_error_is_retryable() {
+    fn retryable_error_classification() {
         use ethercrab::error::{Error, PduError, TimeoutError};
         assert!(is_retryable(&Error::Timeout(TimeoutError::Pdu)));
-        assert!(is_retryable(&Error::Internal));
         assert!(is_retryable(&Error::WorkingCounter {
             expected: 3,
             received: 1,
         }));
-        assert!(is_retryable(&Error::Pdu(PduError::TooLong)));
-        assert!(is_retryable(&Error::Pdu(PduError::CreateFrame)));
-        assert!(is_retryable(&Error::Pdu(PduError::Ethernet)));
+        assert!(is_retryable(&Error::Pdu(PduError::Decode)));
+        assert!(is_retryable(&Error::Pdu(PduError::InvalidIndex(0))));
+        assert!(is_retryable(&Error::Pdu(PduError::InvalidFrameState)));
+        assert!(is_retryable(&Error::Pdu(PduError::SwapState)));
+
+        assert!(!is_retryable(&Error::Internal));
+        assert!(!is_retryable(&Error::Pdu(PduError::TooLong)));
+        assert!(!is_retryable(&Error::Pdu(PduError::CreateFrame)));
+        assert!(!is_retryable(&Error::Pdu(PduError::Ethernet)));
         assert!(!is_retryable(&Error::StateTransition));
         assert!(!is_retryable(&Error::SendFrame));
         assert!(!is_retryable(&Error::ReceiveFrame));
@@ -1812,139 +1357,27 @@ mod tests {
     }
 
     #[test]
-    fn esc_watchdog_timeout_us_matches_etg1000_4_defaults() {
-        // Default Beckhoff divider = 2498 (100 us/tick), ticks = 1000 -> 100 ms
-        assert_eq!(esc_watchdog_timeout_us(2498, 1000), 100_000);
-        assert_eq!(esc_watchdog_timeout_us(2498, 0), 0);
-        assert_eq!(esc_watchdog_timeout_us(2498, 15_000), 1_500_000);
-    }
+    fn compute_subdevice_op_mask_tracks_station_addresses_and_ignores_out_of_range() {
+        use ethercrab::SubDeviceState;
 
-    #[test]
-    fn track_op_drop_logs_once_per_episode() {
-        let mut logged = false;
-        assert!(!track_op_drop(&mut logged, true));
-        assert!(track_op_drop(&mut logged, false));
-        assert!(!track_op_drop(&mut logged, false));
-        assert!(!track_op_drop(&mut logged, true));
-        assert!(track_op_drop(&mut logged, false));
-    }
+        assert_eq!(crate::subdevice_op_bit(0x0fff), None);
+        assert_eq!(crate::subdevice_op_bit(0x1000), Some(1 << 0));
+        assert_eq!(crate::subdevice_op_bit(0x1004), Some(1 << 4));
+        assert_eq!(crate::subdevice_op_bit(0x1020), None);
 
-    #[test]
-    fn op_recovery_debounce_resets_on_error_and_requires_threshold() {
-        let mut stable = 50;
-        stable = advance_stable_cycles(stable, false);
-        assert_eq!(stable, 0);
-        assert!(!should_service_op_recovery(true, stable, 50));
-
-        for _ in 0..49 {
-            stable = advance_stable_cycles(stable, true);
-            assert!(!should_service_op_recovery(true, stable, 50));
-        }
-
-        stable = advance_stable_cycles(stable, true);
-        assert_eq!(stable, 50);
-        assert!(should_service_op_recovery(true, stable, 50));
-        assert!(!should_service_op_recovery(false, stable, 50));
-    }
-
-    #[test]
-    fn should_read_al_status_code_skips_failed_and_clean_op_or_safeop_reads() {
-        assert!(!should_read_al_status_code(Err(())));
-        assert!(!should_read_al_status_code(Ok(0x0008)));
-        assert!(!should_read_al_status_code(Ok(0x0004)));
-        assert!(should_read_al_status_code(Ok(0x0014)));
-        assert!(should_read_al_status_code(Ok(0x0002)));
-        assert!(should_read_al_status_code(Ok(0x0012)));
-    }
-
-    #[test]
-    fn esc_inventory_scanner_advances_one_register_per_cycle_and_aborts_on_timeout() {
-        let mut scanner = EscInventoryScanner::default();
-        assert!(scanner.has_remaining(3));
-        assert_eq!(scanner.step, EscInventoryStep::DlStatus);
-
-        assert_eq!(
-            scanner.apply_dl_status(Ok(0x0015)),
-            EscStepOutcome::Continue
-        );
-        assert_eq!(scanner.step, EscInventoryStep::WatchdogDivider);
-
-        scanner.sample.wd_divider = Some(2498);
-        assert_eq!(
-            scanner.advance_non_dl_step(false, Some(EscInventoryStep::PdiWatchdog)),
-            EscStepOutcome::Continue
-        );
-        scanner.sample.pdi_wd_ticks = Some(1000);
-        assert_eq!(
-            scanner.advance_non_dl_step(false, Some(EscInventoryStep::SmWatchdog)),
-            EscStepOutcome::Continue
-        );
-        scanner.sample.sm_wd_ticks = Some(1000);
-        assert_eq!(
-            scanner.advance_non_dl_step(false, Some(EscInventoryStep::DcSyncActive)),
-            EscStepOutcome::Continue
-        );
-        // Non-timeout optional register miss keeps None and continues
-        assert_eq!(
-            scanner.advance_non_dl_step(false, Some(EscInventoryStep::DcSync0CycleTime)),
-            EscStepOutcome::Continue
-        );
-        scanner.sample.dc_sync0_cycle_ns = Some(1_000_000);
-        assert_eq!(
-            scanner.advance_non_dl_step(false, Some(EscInventoryStep::RxErrors)),
-            EscStepOutcome::Continue
-        );
-        scanner.sample.rx_err = Some([1, 2, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(
-            scanner.advance_non_dl_step(false, Some(EscInventoryStep::LostLink)),
-            EscStepOutcome::Continue
-        );
-        scanner.sample.lost_link = Some([0, 0, 0, 0]);
-        let completed = scanner.advance_non_dl_step(false, None);
-        let EscStepOutcome::Completed(sample) = completed else {
-            panic!("expected completed sample");
-        };
-        assert_eq!(sample.dl_status, Some(0x0015));
-        assert_eq!(sample.wd_divider, Some(2498));
-        assert_eq!(sample.dc_sync_active, None);
-        assert_eq!(sample.dc_sync0_cycle_ns, Some(1_000_000));
-        assert_eq!(scanner.subdevice_index, 1);
-        assert_eq!(scanner.step, EscInventoryStep::DlStatus);
-
-        // Mandatory DlStatus read error aborts immediately and advances subdevice index
-        assert_eq!(scanner.apply_dl_status(Err(())), EscStepOutcome::Aborted);
-        assert_eq!(scanner.subdevice_index, 2);
-        assert_eq!(scanner.step, EscInventoryStep::DlStatus);
-
-        // Mid-scan timeout aborts and advances subdevice index
-        assert_eq!(
-            scanner.apply_dl_status(Ok(0x0015)),
-            EscStepOutcome::Continue
-        );
-        assert_eq!(
-            scanner.advance_non_dl_step(true, Some(EscInventoryStep::PdiWatchdog)),
-            EscStepOutcome::Aborted
-        );
-        assert_eq!(scanner.subdevice_index, 3);
-        assert!(!scanner.has_remaining(3));
-    }
-
-    #[test]
-    fn pending_esc_error_read_steps_one_register_per_cycle_and_aborts_on_failure() {
-        let mut req = PendingEscErrorRead::new(0x1001, "op_recovery_needs_ack");
-        assert!(req.record_dl_status(Ok(0x0015)));
-        assert!(req.record_rx_err(Ok([1, 0, 0, 0, 0, 0, 0, 0])));
-        let done = req.record_lost_link(Ok([2, 0, 0, 0])).expect("completed");
-        assert_eq!(done.addr, 0x1001);
-        assert_eq!(done.dl_status, Some(0x0015));
-        assert_eq!(done.rx_err, Some([1, 0, 0, 0, 0, 0, 0, 0]));
-        assert_eq!(done.lost_link, Some([2, 0, 0, 0]));
-
-        let mut fail_dl = PendingEscErrorRead::new(0x1002, "op_recovery_locked_out");
-        assert!(!fail_dl.record_dl_status(Err(())));
-
-        let mut fail_rx = PendingEscErrorRead::new(0x1003, "op_recovery_needs_ack");
-        assert!(fail_rx.record_dl_status(Ok(0x0015)));
-        assert!(!fail_rx.record_rx_err(Err(())));
+        let states = [
+            SubDeviceState::Op,
+            SubDeviceState::Op,
+            SubDeviceState::Op,
+            SubDeviceState::SafeOp,
+            SubDeviceState::Op,
+            SubDeviceState::Op,
+        ];
+        let addrs = [0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x2000];
+        let mask = compute_subdevice_op_mask(&states, &addrs);
+        assert_eq!(mask, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4));
+        assert_eq!(mask & crate::subdevice_op_bit(0x1003).unwrap(), 0);
+        assert_ne!(mask & crate::subdevice_op_bit(0x1002).unwrap(), 0);
+        assert_ne!(mask & crate::subdevice_op_bit(0x1004).unwrap(), 0);
     }
 }

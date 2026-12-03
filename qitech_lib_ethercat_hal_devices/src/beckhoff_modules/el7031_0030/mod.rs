@@ -30,6 +30,9 @@ pub struct EL7031_0030 {
     pub rxpdo: EL7031_0030RxPdo,
     pub configuration: EL7031_0030Configuration,
     pub counter_wrapper: CounterWrapperU16U128,
+    bus_operational: bool,
+    manual_reset: bool,
+    error_reset_pulse: bool,
 }
 
 impl EthercatDeviceProcessing for EL7031_0030 {
@@ -70,8 +73,13 @@ impl EthercatDeviceProcessing for EL7031_0030 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        // Mirror status.error rather than latching so rising-edge (0 -> 1) resets re-arm.
-        stm_control.reset = stm_status.error;
+        // Beckhoff 7010:02 triggers on rising edges; toggle on persistent errors and preserve manual reset.
+        if stm_status.error {
+            self.error_reset_pulse = !self.error_reset_pulse;
+        } else {
+            self.error_reset_pulse = false;
+        }
+        stm_control.reset = self.manual_reset || self.error_reset_pulse;
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -93,6 +101,14 @@ impl EthercatDeviceProcessing for EL7031_0030 {
 
         Ok(())
     }
+
+    fn set_bus_operational(&mut self, operational: bool) {
+        self.bus_operational = operational;
+    }
+
+    fn is_bus_operational(&self) -> bool {
+        self.bus_operational
+    }
 }
 
 impl NewEthercatDevice for EL7031_0030 {
@@ -103,6 +119,9 @@ impl NewEthercatDevice for EL7031_0030 {
             rxpdo: configuration.rxpdo_assignment(),
             configuration,
             counter_wrapper: CounterWrapperU16U128::new(),
+            bus_operational: true,
+            manual_reset: false,
+            error_reset_pulse: false,
         }
     }
 }
@@ -131,6 +150,7 @@ impl StepperVelocityEL70x1Device for EL7031_0030 {
 
                 match &mut self.rxpdo.stm_control {
                     Some(stm_control) => {
+                        self.manual_reset = value.reset;
                         stm_control.enable = value.enable;
                         stm_control.reduce_torque = value.reduce_torque;
                         stm_control.reset = value.reset;
@@ -225,7 +245,7 @@ impl StepperVelocityEL70x1Device for EL7031_0030 {
                     velocity: stm_velocity.velocity,
                     enable: stm_control.enable,
                     reduce_torque: stm_control.reduce_torque,
-                    reset: stm_control.reset,
+                    reset: self.manual_reset,
                     set_counter: self.counter_wrapper.get_override(),
                 })
             }
@@ -420,16 +440,20 @@ mod tests {
     use bitvec::prelude::*;
     use qitech_lib_ethercat_hal::device::EthercatDevice;
 
-    #[test]
-    fn output_pre_process_clears_reset_and_updates_wire_bit() {
-        let mut configuration = EL7031_0030Configuration::default();
-        configuration.pdo_assignment = EL7031_0030PredefinedPdoAssignment::VelocityControlCompact;
+    fn make_velocity_device() -> EL7031_0030 {
+        let mut configuration = EL7031_0030Configuration {
+            pdo_assignment: EL7031_0030PredefinedPdoAssignment::VelocityControlCompact,
+            ..EL7031_0030Configuration::default()
+        };
         configuration.stm_features.operation_mode = EL70x1OperationMode::DirectVelocity;
         let mut dev = EL7031_0030 {
             txpdo: configuration.txpdo_assignment(),
             rxpdo: configuration.rxpdo_assignment(),
             configuration,
             counter_wrapper: CounterWrapperU16U128::new(),
+            bus_operational: true,
+            manual_reset: false,
+            error_reset_pulse: false,
         };
         dev.set_output(
             0,
@@ -442,32 +466,95 @@ mod tests {
             },
         )
         .unwrap();
+        dev
+    }
 
+    #[test]
+    fn output_pre_process_single_cycle_error_rearms_reset_bit() {
+        let mut dev = make_velocity_device();
         let mut buf = [0u8; 8];
 
         dev.txpdo.stm_status.as_mut().unwrap().error = false;
         dev.output_pre_process().unwrap();
-        assert!(!dev.rxpdo.stm_control.as_ref().unwrap().reset);
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        assert_eq!(buf[4] & 0x03, 0x01);
 
         dev.txpdo.stm_status.as_mut().unwrap().error = true;
         dev.output_pre_process().unwrap();
-        assert!(dev.rxpdo.stm_control.as_ref().unwrap().reset);
+        buf.fill(0);
         dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
         assert_eq!(buf[4] & 0x03, 0x03);
 
         dev.txpdo.stm_status.as_mut().unwrap().error = false;
         dev.output_pre_process().unwrap();
-        let ctrl = dev.rxpdo.stm_control.as_ref().unwrap();
-        assert!(!ctrl.reset);
-        assert!(ctrl.enable);
+        buf.fill(0);
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        assert_eq!(buf[4] & 0x03, 0x01);
         assert_eq!(dev.rxpdo.stm_velocity.as_ref().unwrap().velocity, -456);
+    }
 
+    #[test]
+    fn output_pre_process_persistent_error_pulses_rising_edge() {
+        let mut dev = make_velocity_device();
+        let mut buf = [0u8; 8];
+        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+
+        for expected_bit in [0x03u8, 0x01, 0x03, 0x01] {
+            dev.output_pre_process().unwrap();
+            buf.fill(0);
+            dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+            assert_eq!(buf[4] & 0x03, expected_bit);
+        }
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        dev.output_pre_process().unwrap();
         buf.fill(0);
         dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
         assert_eq!(buf[4] & 0x03, 0x01);
 
         dev.txpdo.stm_status.as_mut().unwrap().error = true;
         dev.output_pre_process().unwrap();
-        assert!(dev.rxpdo.stm_control.as_ref().unwrap().reset);
+        buf.fill(0);
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        assert_eq!(buf[4] & 0x03, 0x03);
+    }
+
+    #[test]
+    fn output_pre_process_preserves_manual_reset() {
+        let mut dev = make_velocity_device();
+        let mut buf = [0u8; 8];
+
+        dev.set_output(
+            0,
+            StepperVelocityEL70x1Output {
+                velocity: -456,
+                enable: true,
+                reduce_torque: false,
+                reset: true,
+                set_counter: None,
+            },
+        )
+        .unwrap();
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        dev.output_pre_process().unwrap();
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        assert_eq!(buf[4] & 0x03, 0x03);
+
+        dev.set_output(
+            0,
+            StepperVelocityEL70x1Output {
+                velocity: -456,
+                enable: true,
+                reduce_torque: false,
+                reset: false,
+                set_counter: None,
+            },
+        )
+        .unwrap();
+        dev.output_pre_process().unwrap();
+        buf.fill(0);
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        assert_eq!(buf[4] & 0x03, 0x01);
     }
 }

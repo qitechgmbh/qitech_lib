@@ -22,7 +22,7 @@ pub use op_recovery::OpRecoveryConfig;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
@@ -55,6 +55,18 @@ pub const MAX_SUBDEVICES: usize = 32;
 pub const MAX_PDU_DATA: usize = PduStorage::element_size(512);
 pub const MAX_FRAMES: usize = 32;
 pub const PDI_LEN: usize = 1024;
+pub const BASE_SUBDEVICE_ADDRESS: u16 = 0x1000;
+
+pub(crate) fn subdevice_op_bit(device_address: u16) -> Option<u32> {
+    const { assert!(MAX_SUBDEVICES <= 32) };
+    let idx = usize::from(device_address.checked_sub(BASE_SUBDEVICE_ADDRESS)?);
+    (idx < MAX_SUBDEVICES).then(|| 1u32 << idx)
+}
+
+/// Checks whether `device_address` is operational in a snapshot read via `subdevice_op_mask`.
+pub fn is_subdevice_operational_in_mask(mask: u32, device_address: u16) -> bool {
+    subdevice_op_bit(device_address).is_some_and(|bit| (mask & bit) != 0)
+}
 
 static PDU_STORAGE: PduStorage<MAX_FRAMES, MAX_PDU_DATA> = PduStorage::new();
 pub struct EtherCATController<C, P>
@@ -70,6 +82,7 @@ where
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     state: Arc<AtomicU8>,
     all_subdevices_operational: Arc<AtomicBool>,
+    subdevice_op_mask: Arc<AtomicU32>,
     inputs_ready: Arc<AtomicBool>,
     dc_system_time_ns: Arc<AtomicU64>,
     current_config: MasterConfiguration,
@@ -107,6 +120,7 @@ where
         state: Arc<AtomicU8>,
         subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
         all_subdevices_operational: Arc<AtomicBool>,
+        subdevice_op_mask: Arc<AtomicU32>,
         inputs_ready: Arc<AtomicBool>,
         transition_log: TransitionLog,
         op_error_tx: Sender<OpCycleError>,
@@ -129,6 +143,7 @@ where
             output_consumer: output,
             current_config: config,
             all_subdevices_operational,
+            subdevice_op_mask,
             dc_system_time_ns,
             inputs_ready,
         }
@@ -253,6 +268,7 @@ where
     state: Arc<AtomicU8>,
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     all_op: Arc<AtomicBool>,
+    subdevice_op_mask: Arc<AtomicU32>,
     dc_sys_time: Arc<AtomicU64>,
     inputs_ready: Arc<AtomicBool>,
     transition_log: TransitionLog,
@@ -271,6 +287,14 @@ where
 
     pub fn check_all_op(&self) -> bool {
         self.all_op.load(Relaxed)
+    }
+
+    pub fn subdevice_op_mask(&self) -> u32 {
+        self.subdevice_op_mask.load(Relaxed)
+    }
+
+    pub fn is_subdevice_operational(&self, device_address: u16) -> bool {
+        is_subdevice_operational_in_mask(self.subdevice_op_mask(), device_address)
     }
 
     pub fn get_dc_sys_time_ns(&self) -> u64 {
@@ -383,6 +407,14 @@ where
 
     pub fn check_all_op(&self) -> bool {
         self.app_handle.check_all_op()
+    }
+
+    pub fn subdevice_op_mask(&self) -> u32 {
+        self.app_handle.subdevice_op_mask()
+    }
+
+    pub fn is_subdevice_operational(&self, device_address: u16) -> bool {
+        self.app_handle.is_subdevice_operational(device_address)
     }
 
     /// Next `tx_rx` failure reported by the controller in OP, if any. Doesn't block.
@@ -890,10 +922,8 @@ pub struct MasterConfiguration {
     /// When set, a failure streak aborts once `failure_duration >= max_consecutive_failure_duration`
     /// (in addition to the `max_consecutive_tx_rx_failures` count cap).
     pub max_consecutive_failure_duration: Option<Duration>,
-    /// Global EtherCrab PDU timeout used for Init, PreOp, SDO, and EEPROM operations.
+    /// Global EtherCrab PDU timeout used for cyclic and non-cyclic exchanges.
     pub pdu_timeout: Duration,
-    /// Per-cycle deadline for cyclic `tx_rx_dc` exchanges in OP.
-    pub op_pdu_timeout: Duration,
     /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
     pub op_recovery: OpRecoveryConfig,
 }
@@ -909,8 +939,7 @@ impl Default for MasterConfiguration {
             op_ramp_grace_cycles: 10000,
             max_consecutive_tx_rx_failures: 5,
             max_consecutive_failure_duration: None,
-            pdu_timeout: Duration::from_millis(300),
-            op_pdu_timeout: Duration::from_millis(10),
+            pdu_timeout: Duration::from_millis(50),
             op_recovery: OpRecoveryConfig::default(),
         }
     }
@@ -935,6 +964,7 @@ pub fn init_ethercat(
     let subdevice_count: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let state: Arc<AtomicU8> = Arc::new(AtomicU8::new(EtherCATState::NoInterface.into()));
     let all_op: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let subdevice_op_mask: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
     let dc_sys_time: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>> =
         Arc::new(Mutex::new([MetaSubdevice::default(); MAX_SUBDEVICES]));
@@ -962,6 +992,7 @@ pub fn init_ethercat(
             state.clone(),
             subdevices.clone(),
             all_op.clone(),
+            subdevice_op_mask.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
             op_error_tx.clone(),
@@ -982,6 +1013,7 @@ pub fn init_ethercat(
             state.clone(),
             subdevices.clone(),
             all_op.clone(),
+            subdevice_op_mask.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
             op_error_tx.clone(),
@@ -998,6 +1030,7 @@ pub fn init_ethercat(
         state,
         subdevices,
         all_op,
+        subdevice_op_mask,
         dc_sys_time,
         inputs_ready,
         transition_log,
@@ -1053,8 +1086,7 @@ mod tests {
     #[test]
     fn master_configuration_default_timeouts_and_recovery() {
         let cfg = MasterConfiguration::default();
-        assert_eq!(cfg.pdu_timeout, Duration::from_millis(300));
-        assert_eq!(cfg.op_pdu_timeout, Duration::from_millis(10));
+        assert_eq!(cfg.pdu_timeout, Duration::from_millis(50));
         assert_eq!(cfg.max_consecutive_tx_rx_failures, 5);
         assert!(cfg.max_consecutive_failure_duration.is_none());
         assert!(!cfg.op_recovery.enabled);

@@ -163,6 +163,14 @@ pub trait EthercatDeviceProcessing {
     fn output_pre_process(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }
+
+    /// Updates cached bus-level operational state for the underlying EtherCAT subdevice.
+    fn set_bus_operational(&mut self, _operational: bool) {}
+
+    /// Returns cached bus-level operational state for the underlying EtherCAT subdevice.
+    fn is_bus_operational(&self) -> bool {
+        true
+    }
 }
 
 /// A constructor trait for devices

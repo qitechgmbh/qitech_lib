@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{
-    ChannelError, DiagnosticRequest, DiagnosticResponse, EtherCATController, EtherCATState,
-    EthercatErr, MAX_SUBDEVICES, Mailbox, TripleBufProducer,
+    BASE_SUBDEVICE_ADDRESS, ChannelError, DiagnosticRequest, DiagnosticResponse,
+    EtherCATController, EtherCATState, EthercatErr, MAX_SUBDEVICES, Mailbox, TripleBufProducer,
 };
 
 const MAX_REPORTS: usize = 32;
@@ -24,12 +24,9 @@ const MAX_REPORTS: usize = 32;
 /// the state machine for seconds.
 const SNAPSHOT_DEADLINE: Duration = Duration::from_millis(500);
 
-/// First configured station address ethercrab hands out; the rest are contiguous from here.
-const BASE_SUBDEVICE_ADDRESS: u16 = 0x1000;
-
 /// `AlStatus` (0x0130): low nibble is the state, bit 4 is the error flag.
-const AL_STATUS_STATE_MASK: u16 = 0x000F;
-const AL_STATUS_ERROR_FLAG: u16 = 0x0010;
+pub const AL_STATUS_STATE_MASK: u16 = 0x000F;
+pub const AL_STATUS_ERROR_FLAG: u16 = 0x0010;
 
 /// One subdevice's AL state, from `AlStatus` (0x0130) and `AlStatusCode` (0x0134).
 #[derive(Clone, Debug)]
@@ -212,7 +209,8 @@ impl fmt::Debug for TransitionLog {
     }
 }
 
-fn decode_al_status(raw: u16) -> (Option<SubDeviceState>, bool) {
+/// Decodes raw `AlStatus` (`0x0130`) into `(state, error_flag)`.
+pub fn decode_al_status(raw: u16) -> (Option<SubDeviceState>, bool) {
     let state = SubDeviceState::unpack_from_slice(&[(raw & AL_STATUS_STATE_MASK) as u8]).ok();
     (state, raw & AL_STATUS_ERROR_FLAG != 0)
 }
