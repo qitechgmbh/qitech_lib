@@ -18,8 +18,11 @@ pub const MAX_TRACKED_ATTEMPTS: usize = 16;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpRecoveryConfig {
     pub enabled: bool,
-    /// Maximum `WriteOp` attempts per subdevice within `window` (capped at [`MAX_TRACKED_ATTEMPTS`]).
+    /// Maximum `WriteOp` attempts per single outage episode (capped at [`MAX_TRACKED_ATTEMPTS`]).
     pub max_attempts: u32,
+    /// Maximum completed outage recoveries per subdevice within `window` before the flapping
+    /// circuit-breaker locks out (capped at [`MAX_TRACKED_ATTEMPTS`]).
+    pub max_recoveries_in_window: u32,
     /// Maximum consecutive `Inspect` / `WriteAck` failures before locking out a subdevice,
     /// tracked separately from `WriteOp` attempts.
     pub max_inspect_retries: u32,
@@ -38,6 +41,7 @@ impl Default for OpRecoveryConfig {
         Self {
             enabled: false,
             max_attempts: 5,
+            max_recoveries_in_window: 5,
             max_inspect_retries: 60,
             window: Duration::from_secs(60),
             step_interval: Duration::from_millis(50),
@@ -45,6 +49,19 @@ impl Default for OpRecoveryConfig {
             stable_cycles_before_recovery: 50,
             allowed_identities: None,
         }
+    }
+}
+
+impl OpRecoveryConfig {
+    /// Worst-case wall-clock budget for a single outage recovery episode:
+    /// stable-cycle debounce + `max_attempts` rounds of ack/confirm + 1 s safety margin.
+    pub fn recovery_budget(&self, cycle_time: Duration) -> Duration {
+        let attempts = self.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
+        let debounce = cycle_time.saturating_mul(self.stable_cycles_before_recovery);
+        let per_attempt = self.step_interval.saturating_add(self.op_confirm_timeout);
+        debounce
+            .saturating_add(per_attempt.saturating_mul(attempts))
+            .saturating_add(Duration::from_secs(1))
     }
 }
 
@@ -151,8 +168,9 @@ enum SlotPhase {
 #[derive(Clone, Copy, Debug)]
 struct SlotState {
     phase: SlotPhase,
-    attempts: [Option<Instant>; MAX_TRACKED_ATTEMPTS],
-    next_attempt_slot: usize,
+    outage_attempts: u32,
+    recoveries: [Option<Instant>; MAX_TRACKED_ATTEMPTS],
+    next_recovery_slot: usize,
     inspect_failures: u32,
     dropped_at: Option<Instant>,
     last_status_code: Option<AlStatusCode>,
@@ -163,8 +181,9 @@ impl SlotState {
     const fn new() -> Self {
         Self {
             phase: SlotPhase::Idle,
-            attempts: [None; MAX_TRACKED_ATTEMPTS],
-            next_attempt_slot: 0,
+            outage_attempts: 0,
+            recoveries: [None; MAX_TRACKED_ATTEMPTS],
+            next_recovery_slot: 0,
             inspect_failures: 0,
             dropped_at: None,
             last_status_code: None,
@@ -172,16 +191,16 @@ impl SlotState {
         }
     }
 
-    fn record_attempt(&mut self, now: Instant) {
-        self.attempts[self.next_attempt_slot] = Some(now);
-        self.next_attempt_slot = (self.next_attempt_slot + 1) % MAX_TRACKED_ATTEMPTS;
+    fn record_recovery(&mut self, now: Instant) {
+        self.recoveries[self.next_recovery_slot] = Some(now);
+        self.next_recovery_slot = (self.next_recovery_slot + 1) % MAX_TRACKED_ATTEMPTS;
     }
 
-    fn attempts_in_window(&self, now: Instant, window: Duration) -> u32 {
-        self.attempts
+    fn recoveries_in_window(&self, now: Instant, window: Duration) -> u32 {
+        self.recoveries
             .iter()
             .flatten()
-            .filter(|&&ts| now.saturating_duration_since(ts) <= window)
+            .filter(|&&ts| now.saturating_duration_since(ts) < window)
             .count() as u32
     }
 }
@@ -260,15 +279,18 @@ impl OpRecoveryTracker {
                             .dropped_at
                             .map(|t| now.saturating_duration_since(t))
                             .unwrap_or(Duration::ZERO);
+                        let attempts = slot.outage_attempts;
+                        if attempts > 0 {
+                            slot.record_recovery(now);
+                        }
                         slot.pending_event = Some(RecoveryEvent::Recovered {
                             index,
-                            attempts_in_window: slot.attempts_in_window(now, self.config.window),
+                            attempts_in_window: attempts,
                             downtime,
                             last_status_code: slot.last_status_code,
                         });
                         slot.phase = SlotPhase::Idle;
-                        slot.attempts = [None; MAX_TRACKED_ATTEMPTS];
-                        slot.next_attempt_slot = 0;
+                        slot.outage_attempts = 0;
                         slot.inspect_failures = 0;
                         slot.dropped_at = None;
                         slot.last_status_code = None;
@@ -306,6 +328,7 @@ impl OpRecoveryTracker {
                     slot.phase = SlotPhase::NeedInspectStatus { earliest: now };
                 }
                 SlotPhase::BudgetLockedOut { until } if now >= until => {
+                    slot.outage_attempts = 0;
                     slot.inspect_failures = 0;
                     slot.phase = SlotPhase::NeedInspectStatus { earliest: now };
                 }
@@ -417,8 +440,23 @@ impl OpRecoveryTracker {
         }
 
         slot.inspect_failures = 0;
+        let max_recoveries = self
+            .config
+            .max_recoveries_in_window
+            .min(MAX_TRACKED_ATTEMPTS as u32);
+        if slot.recoveries_in_window(now, self.config.window) >= max_recoveries {
+            slot.phase = SlotPhase::BudgetLockedOut {
+                until: now + self.config.window,
+            };
+            return InspectDecision::LockedOut {
+                state,
+                error_flag: false,
+                status_code: slot.last_status_code,
+                reason: "recovery flapping circuit-breaker budget exhausted",
+            };
+        }
         let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
-        if slot.attempts_in_window(now, self.config.window) >= max_attempts {
+        if slot.outage_attempts >= max_attempts {
             slot.phase = SlotPhase::BudgetLockedOut {
                 until: now + self.config.window,
             };
@@ -481,8 +519,24 @@ impl OpRecoveryTracker {
             };
         }
 
+        let max_recoveries = self
+            .config
+            .max_recoveries_in_window
+            .min(MAX_TRACKED_ATTEMPTS as u32);
+        if slot.recoveries_in_window(now, self.config.window) >= max_recoveries {
+            slot.phase = SlotPhase::BudgetLockedOut {
+                until: now + self.config.window,
+            };
+            return InspectDecision::LockedOut {
+                state: Some(SubDeviceState::SafeOp),
+                error_flag: true,
+                status_code: Some(code),
+                reason: "recovery flapping circuit-breaker budget exhausted",
+            };
+        }
+
         let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
-        if slot.attempts_in_window(now, self.config.window) >= max_attempts {
+        if slot.outage_attempts >= max_attempts {
             slot.phase = SlotPhase::BudgetLockedOut {
                 until: now + self.config.window,
             };
@@ -519,9 +573,9 @@ impl OpRecoveryTracker {
                 return;
             }
 
-            slot.record_attempt(now);
+            slot.outage_attempts = slot.outage_attempts.saturating_add(1);
             let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
-            if slot.attempts_in_window(now, self.config.window) >= max_attempts {
+            if slot.outage_attempts >= max_attempts {
                 slot.phase = SlotPhase::BudgetLockedOut {
                     until: now + self.config.window,
                 };
@@ -539,7 +593,7 @@ impl OpRecoveryTracker {
                 earliest: now + self.config.step_interval,
             };
         } else {
-            slot.record_attempt(now);
+            slot.outage_attempts = slot.outage_attempts.saturating_add(1);
             slot.phase = SlotPhase::WaitingForOp { requested_at: now };
         }
     }
@@ -556,6 +610,7 @@ mod tests {
         OpRecoveryTracker::new(OpRecoveryConfig {
             enabled: true,
             max_attempts: 3,
+            max_recoveries_in_window: 3,
             max_inspect_retries: 60,
             window: Duration::from_secs(60),
             step_interval: Duration::from_millis(50),
@@ -716,11 +771,8 @@ mod tests {
             enabled: true,
             max_attempts: 1,
             max_inspect_retries: 5,
-            window: Duration::from_secs(60),
-            step_interval: Duration::from_millis(50),
-            op_confirm_timeout: Duration::from_millis(1000),
-            stable_cycles_before_recovery: 50,
             allowed_identities: Some(&[EL7031_ID]),
+            ..OpRecoveryConfig::default()
         });
         let t0 = Instant::now();
         tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t0);
@@ -753,11 +805,8 @@ mod tests {
             enabled: true,
             max_attempts: 2,
             max_inspect_retries: 10,
-            window: Duration::from_secs(60),
-            step_interval: Duration::from_millis(50),
-            op_confirm_timeout: Duration::from_millis(1000),
-            stable_cycles_before_recovery: 50,
             allowed_identities: Some(&[EL7031_ID]),
+            ..OpRecoveryConfig::default()
         });
         let t0 = Instant::now();
         tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t0);
@@ -804,11 +853,8 @@ mod tests {
             enabled: true,
             max_attempts: 1,
             max_inspect_retries: 3,
-            window: Duration::from_secs(60),
-            step_interval: Duration::from_millis(50),
-            op_confirm_timeout: Duration::from_millis(1000),
-            stable_cycles_before_recovery: 50,
             allowed_identities: Some(&[EL7031_ID]),
+            ..OpRecoveryConfig::default()
         });
         let t0 = Instant::now();
         tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t0);
@@ -956,5 +1002,75 @@ mod tests {
             Some(RecoveryEvent::Recovered { index: 1, .. })
         ));
         assert!(!tracker.has_non_idle_slots());
+    }
+
+    #[test]
+    fn flapping_terminal_locks_out_after_max_recoveries_in_window() {
+        let mut tracker = tracker_for_el70xx();
+        let t0 = Instant::now();
+
+        // 3 rapid 1-attempt drop/recover cycles consume max_recoveries_in_window (3).
+        for i in 0..3u64 {
+            let t_drop = t0 + Duration::from_secs(i * 5);
+            tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t_drop);
+            drive_clean_safeop_write_op(&mut tracker, 0, t_drop, true);
+            tracker.observe_states(
+                &[SubDeviceState::Op],
+                &[EL7031_ID],
+                t_drop + Duration::from_millis(20),
+            );
+            assert!(matches!(
+                tracker.take_event(),
+                Some(RecoveryEvent::Recovered {
+                    attempts_in_window: 1,
+                    ..
+                })
+            ));
+        }
+
+        // 4th dropout within the 60s window trips the flapping circuit breaker.
+        let t_flap = t0 + Duration::from_secs(15);
+        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t_flap);
+        assert!(matches!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t_flap),
+            InspectDecision::LockedOut {
+                reason: "recovery flapping circuit-breaker budget exhausted",
+                ..
+            }
+        ));
+        assert!(tracker.is_locked_out(0));
+
+        // Stays locked mid-window, then cools down after window elapses.
+        tracker.observe_states(
+            &[SubDeviceState::SafeOp],
+            &[EL7031_ID],
+            t_flap + Duration::from_secs(30),
+        );
+        assert!(tracker.is_locked_out(0));
+
+        let t_cool = t_flap + Duration::from_secs(60);
+        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t_cool);
+        assert!(!tracker.is_locked_out(0));
+        assert!(matches!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t_cool),
+            InspectDecision::NeedsOpRequest { .. }
+        ));
+    }
+
+    #[test]
+    fn recovery_budget_scales_with_config_parameters() {
+        let base = OpRecoveryConfig::default();
+        let base_budget = base.recovery_budget(Duration::from_millis(1));
+        assert_eq!(base_budget, Duration::from_millis(6300));
+
+        let slower = OpRecoveryConfig {
+            max_attempts: 8,
+            op_confirm_timeout: Duration::from_millis(1500),
+            ..base
+        };
+        assert_eq!(
+            slower.recovery_budget(Duration::from_millis(2)),
+            Duration::from_millis(13500)
+        );
     }
 }

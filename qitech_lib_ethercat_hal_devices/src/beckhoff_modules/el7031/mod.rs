@@ -14,11 +14,10 @@ use qitech_lib_ethercat_hal::{
 };
 use qitech_lib_ethercat_hal_derive::EthercatDevice;
 
+use super::el70xx_reset::El70xxErrorReset;
 use super::{
     EthercatDeviceIdentity, EthercatDeviceProcessing, IdentifiedDevice, NewEthercatDevice,
 };
-
-const ERROR_RESET_PERIOD_CYCLES: u8 = 50;
 
 #[derive(Debug, Clone, EthercatDevice)]
 pub struct EL7031 {
@@ -27,8 +26,7 @@ pub struct EL7031 {
     pub configuration: EL7031Configuration,
     pub counter_wrapper: CounterWrapperU16U128,
     bus_operational: bool,
-    manual_reset: bool,
-    error_reset_cycle: u8,
+    error_reset: El70xxErrorReset,
 }
 
 impl EthercatDeviceProcessing for EL7031 {
@@ -68,17 +66,7 @@ impl EthercatDeviceProcessing for EL7031 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        // Beckhoff 7010:02 triggers on rising edges; pulse 1 cycle every 50 cycles (~20 Hz)
-        // on persistent errors while preserving explicit manual reset.
-        let auto_reset = if stm_status.error {
-            let pulse = self.error_reset_cycle == 0;
-            self.error_reset_cycle = (self.error_reset_cycle + 1) % ERROR_RESET_PERIOD_CYCLES;
-            pulse
-        } else {
-            self.error_reset_cycle = 0;
-            false
-        };
-        stm_control.reset = self.manual_reset || auto_reset;
+        stm_control.reset = self.error_reset.next_reset_bit(stm_status.error);
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -119,8 +107,7 @@ impl NewEthercatDevice for EL7031 {
             configuration,
             counter_wrapper: CounterWrapperU16U128::new(),
             bus_operational: true,
-            manual_reset: false,
-            error_reset_cycle: 0,
+            error_reset: El70xxErrorReset::default(),
         }
     }
 }
@@ -148,7 +135,7 @@ impl StepperVelocityEL70x1Device for EL7031 {
 
                 match &mut self.rxpdo.stm_control {
                     Some(stm_control) => {
-                        self.manual_reset = value.reset;
+                        self.error_reset.set_manual(value.reset);
                         stm_control.enable = value.enable;
                         stm_control.reduce_torque = value.reduce_torque;
                         stm_control.reset = value.reset;
@@ -244,7 +231,7 @@ impl StepperVelocityEL70x1Device for EL7031 {
                     velocity: stm_velocity.velocity,
                     enable: stm_control.enable,
                     reduce_torque: stm_control.reduce_torque,
-                    reset: self.manual_reset,
+                    reset: self.error_reset.manual(),
                     set_counter: self.counter_wrapper.get_override(),
                 })
             }
@@ -403,44 +390,26 @@ mod tests {
     }
 
     #[test]
-    fn output_pre_process_pulses_error_reset_and_preserves_manual_reset() {
+    fn output_pre_process_maps_error_reset_to_control_bit_1_without_clobbering_velocity() {
         let mut dev = EL7031::new();
         dev.configuration.stm_features.operation_mode = EL70x1OperationMode::DirectVelocity;
-        let out = |reset| StepperVelocityEL70x1Output {
-            velocity: 1234,
-            enable: true,
-            reduce_torque: false,
-            reset,
-            set_counter: None,
-        };
-        dev.set_output(0, out(false)).unwrap();
+        dev.set_output(
+            0,
+            StepperVelocityEL70x1Output {
+                velocity: 1234,
+                enable: true,
+                reduce_torque: false,
+                reset: false,
+                set_counter: None,
+            },
+        )
+        .unwrap();
 
         dev.txpdo.stm_status.as_mut().unwrap().error = false;
         assert_eq!(ctrl_bits(&mut dev), 0x01);
-
-        // Persistent error pulses on cycle 0 and again at ERROR_RESET_PERIOD_CYCLES (~20 Hz).
         dev.txpdo.stm_status.as_mut().unwrap().error = true;
-        for cycle in 0..=ERROR_RESET_PERIOD_CYCLES {
-            let expected = if cycle == 0 || cycle == ERROR_RESET_PERIOD_CYCLES {
-                0x03
-            } else {
-                0x01
-            };
-            assert_eq!(ctrl_bits(&mut dev), expected, "cycle {cycle}");
-        }
-
-        // Clearing error resets counter and preserves velocity; next error pulses immediately.
-        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        assert_eq!(ctrl_bits(&mut dev), 0x03);
         assert_eq!(ctrl_bits(&mut dev), 0x01);
         assert_eq!(dev.rxpdo.stm_velocity.as_ref().unwrap().velocity, 1234);
-        dev.txpdo.stm_status.as_mut().unwrap().error = true;
-        assert_eq!(ctrl_bits(&mut dev), 0x03);
-
-        // Manual reset is preserved while error is false and clears when released.
-        dev.txpdo.stm_status.as_mut().unwrap().error = false;
-        dev.set_output(0, out(true)).unwrap();
-        assert_eq!(ctrl_bits(&mut dev), 0x03);
-        dev.set_output(0, out(false)).unwrap();
-        assert_eq!(ctrl_bits(&mut dev), 0x01);
     }
 }

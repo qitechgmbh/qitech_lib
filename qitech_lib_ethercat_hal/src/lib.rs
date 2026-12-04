@@ -10,6 +10,7 @@ pub(crate) mod ethercrab_impl;
 pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
+mod op_cycle;
 pub mod op_recovery;
 pub mod pdo;
 pub mod sdo;

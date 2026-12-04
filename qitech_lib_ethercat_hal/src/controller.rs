@@ -9,10 +9,11 @@ use crate::ethercrab_impl::enable_dc_sync;
 use crate::ethercrab_impl::enable_dc_sync01;
 use crate::ethercrab_impl::sdo_read;
 use crate::ethercrab_impl::sdo_write;
-use crate::op_recovery::{
-    AL_CONTROL_OP, AL_CONTROL_SAFEOP_ACK, InspectDecision, OpRecoveryConfig, OpRecoveryTracker,
-    RecoveryAction, RecoveryEvent,
+use crate::op_cycle::{
+    OpFailureTracker, SubdeviceOpState, compute_subdevice_op_mask, drain_recovery_events,
+    is_retryable, service_op_recovery,
 };
+use crate::op_recovery::{OpRecoveryConfig, OpRecoveryTracker};
 use crate::{
     ChannelRequests, ChannelResponse, Consumer, ETHERCAT_TX_RX_SIZE, EtherCATState, MAX_SUBDEVICES,
     PDI_LEN, PDU_STORAGE, Producer, al_diagnostics::EtherCATTransition, get_async_runtime,
@@ -24,8 +25,7 @@ use crate::{OpCycleError, OpCycleFailure};
 use ethercrab::std::ethercat_now;
 use ethercrab::subdevice_group::CycleInfo;
 use ethercrab::{
-    AlStatusCode, Command, MainDevice, MainDeviceConfig, RegisterAddress, RetryBehaviour,
-    SubDeviceGroup, Timeouts,
+    MainDevice, MainDeviceConfig, RegisterAddress, RetryBehaviour, SubDeviceGroup, Timeouts,
     subdevice_group::{DcConfiguration, HasDc, NoDc, Op, PreOpPdi},
 };
 use libc::{MCL_CURRENT, MCL_FUTURE, mlockall};
@@ -57,19 +57,6 @@ const DC_STATIC_SYNC_MIN_SAMPLES: u32 = 8;
 const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 const SAFEOP_DC_WARMUP_CYCLES: u32 = 100;
 const OP_RAMP_RECOVERY_START_CYCLE: u32 = 500;
-const OP_MASK_STALE_THRESHOLD: Duration = Duration::from_millis(100);
-
-fn compute_subdevice_op_mask(states: &[ethercrab::SubDeviceState], addresses: &[u16]) -> u32 {
-    let mut mask = 0u32;
-    for (&state, &addr) in states.iter().zip(addresses.iter()) {
-        if state == ethercrab::SubDeviceState::Op
-            && let Some(bit) = crate::subdevice_op_bit(addr)
-        {
-            mask |= bit;
-        }
-    }
-    mask
-}
 
 #[derive(Default)]
 struct DcFramePiState {
@@ -146,162 +133,6 @@ fn setup_tx_rx_thread(
         },
     ));
     return (maindevice, tx_rx_thread);
-}
-
-fn log_inspect_decision(addr: u16, decision: InspectDecision) {
-    match decision {
-        InspectDecision::NeedsCode { .. } | InspectDecision::RetryLater => {}
-        InspectDecision::NeedsAck {
-            raw_al_status,
-            status_code,
-        } => {
-            tracing::warn!(
-                device_address = format_args!("{addr:#06x}"),
-                raw_al_status = format_args!("{raw_al_status:#06x}"),
-                ?status_code,
-                "subdevice left OP with error flag; acknowledging AL error"
-            );
-        }
-        InspectDecision::NeedsOpRequest { raw_al_status } => {
-            tracing::debug!(
-                device_address = format_args!("{addr:#06x}"),
-                raw_al_status = format_args!("{raw_al_status:#06x}"),
-                "subdevice in SafeOp without error flag; requesting OP"
-            );
-        }
-        InspectDecision::LockedOut {
-            state,
-            error_flag,
-            status_code,
-            reason,
-        } => {
-            tracing::error!(
-                device_address = format_args!("{addr:#06x}"),
-                ?state,
-                error_flag,
-                ?status_code,
-                reason,
-                "locking out OP recovery for subdevice"
-            );
-        }
-        InspectDecision::RetryReadFailure { inspect_failures } => {
-            if inspect_failures == 1 || inspect_failures % 10 == 0 {
-                tracing::warn!(
-                    device_address = format_args!("{addr:#06x}"),
-                    inspect_failures,
-                    "transient AL status register read failure during OP recovery inspect; retrying"
-                );
-            }
-        }
-    }
-}
-
-async fn service_op_recovery(
-    tracker: &mut OpRecoveryTracker,
-    maindevice: &MainDevice<'_>,
-    subdevice_addresses: &[u16],
-    now: Instant,
-) {
-    let Some(action) = tracker.next_action(now) else {
-        return;
-    };
-
-    match action {
-        RecoveryAction::InspectStatus { index } => {
-            let addr = subdevice_addresses[index];
-            let status_res = Command::fprd(addr, RegisterAddress::AlStatus.into())
-                .receive::<u16>(maindevice)
-                .await
-                .map_err(|_| ());
-            let decision = tracker.on_inspect_status_result(index, status_res, Instant::now());
-            log_inspect_decision(addr, decision);
-        }
-        RecoveryAction::InspectCode { index } => {
-            let addr = subdevice_addresses[index];
-            let code_res = Command::fprd(addr, RegisterAddress::AlStatusCode.into())
-                .receive::<AlStatusCode>(maindevice)
-                .await
-                .ok();
-            let decision = tracker.on_inspect_code_result(index, code_res, Instant::now());
-            log_inspect_decision(addr, decision);
-        }
-        RecoveryAction::WriteAck { index } => {
-            let addr = subdevice_addresses[index];
-            let res = Command::fpwr(addr, RegisterAddress::AlControl.into())
-                .send_receive::<u16>(maindevice, AL_CONTROL_SAFEOP_ACK)
-                .await;
-            match &res {
-                Ok(_) => tracing::debug!(
-                    device_address = format_args!("{addr:#06x}"),
-                    "acknowledged SafeOp error in AL Control"
-                ),
-                Err(err) => tracing::warn!(
-                    device_address = format_args!("{addr:#06x}"),
-                    %err,
-                    "failed to acknowledge SafeOp error in AL Control"
-                ),
-            }
-            tracker.on_write_result(index, true, res.is_ok(), Instant::now());
-        }
-        RecoveryAction::WriteOp { index } => {
-            let addr = subdevice_addresses[index];
-            let res = Command::fpwr(addr, RegisterAddress::AlControl.into())
-                .send_receive::<u16>(maindevice, AL_CONTROL_OP)
-                .await;
-            match &res {
-                Ok(_) => tracing::debug!(
-                    device_address = format_args!("{addr:#06x}"),
-                    "requested OP transition in AL Control"
-                ),
-                Err(err) => tracing::warn!(
-                    device_address = format_args!("{addr:#06x}"),
-                    %err,
-                    "failed to request OP transition in AL Control"
-                ),
-            }
-            tracker.on_write_result(index, false, res.is_ok(), Instant::now());
-        }
-    }
-}
-
-/// Whether a failed `tx_rx_dc` may succeed on the next cycle. Errors `tx_rx_dc` can't
-/// transiently recover from (state transitions, SDO, EEPROM, socket death) remain fatal.
-fn is_retryable(error: &ethercrab::error::Error) -> bool {
-    use ethercrab::error::{Error, PduError};
-    matches!(
-        error,
-        Error::Timeout(_)
-            | Error::Wire(_)
-            | Error::WorkingCounter { .. }
-            | Error::Pdu(
-                PduError::Decode
-                    | PduError::InvalidIndex(_)
-                    | PduError::Validation(_)
-                    | PduError::InvalidFrameState
-                    | PduError::SwapState
-            )
-    )
-}
-
-fn should_abort_op_cycle(
-    error: &ethercrab::error::Error,
-    consecutive_failures: u32,
-    max_consecutive_failures: u32,
-    failure_duration: Duration,
-    max_failure_duration: Option<Duration>,
-) -> bool {
-    if !is_retryable(error) {
-        return true;
-    }
-    if consecutive_failures > max_consecutive_failures {
-        return true;
-    }
-    if let Some(max_duration) = max_failure_duration
-        && failure_duration >= max_duration
-    {
-        return true;
-    }
-    false
 }
 
 /// Handle a request in PreOp. Returns the response channel of an accepted request to go to OP,
@@ -770,20 +601,19 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     ) -> Result<(), EthercatErr> {
         let mut is_all_op = false;
         let mut not_all_op_cycles: u32 = 0;
-        let mut consecutive_failures: u32 = 0;
-        let mut first_failure_at: Option<Instant> = None;
-        let mut op_drop_logged = false;
-        let mut op_lost_since: Option<Instant> = None;
+        let mut failure_tracker = OpFailureTracker::new(
+            self.current_config
+                .op_recovery
+                .stable_cycles_before_recovery,
+            self.current_config.max_consecutive_tx_rx_failures,
+            self.current_config.max_consecutive_failure_duration,
+        );
+        let mut op_state = SubdeviceOpState::default();
         let mut op_ramp_recovery = OpRecoveryTracker::new(OpRecoveryConfig {
             window: Duration::from_secs(30),
             ..self.current_config.op_recovery
         });
         let mut op_recovery = OpRecoveryTracker::new(self.current_config.op_recovery);
-        let required_stable_cycles = self
-            .current_config
-            .op_recovery
-            .stable_cycles_before_recovery;
-        let mut stable_tx_rx_cycles = required_stable_cycles;
         let ramp_started = Instant::now();
         let cycle_time_ns = self.current_config.target_cycle_time_us as i64 * 1000;
         let group = group_opt.unwrap();
@@ -805,33 +635,26 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             let cycle_start = Instant::now();
             let response = match group.tx_rx_dc(maindevice).await {
                 Ok(response) => {
-                    if consecutive_failures > 0 {
-                        let outage_ms = first_failure_at
-                            .map(|t| cycle_start.saturating_duration_since(t).as_millis() as u64)
-                            .unwrap_or(0);
+                    if let Some((recovered_after_failures, outage_ms)) =
+                        failure_tracker.record_success(cycle_start)
+                    {
                         tracing::debug!(
-                            recovered_after_failures = consecutive_failures,
+                            recovered_after_failures,
                             outage_ms,
                             all_op = response.all_op(),
                             "cyclic EtherCAT exchange resumed after failure streak"
                         );
                         dc_frame_pi_state.integral = 0;
-                        consecutive_failures = 0;
-                        first_failure_at = None;
                     }
-                    stable_tx_rx_cycles = stable_tx_rx_cycles.saturating_add(1);
                     response
                 }
                 Err(error) => {
-                    if consecutive_failures == 0 {
-                        first_failure_at = Some(cycle_start);
-                    }
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    let failure_duration = first_failure_at.map_or(Duration::ZERO, |t| t.elapsed());
-                    stable_tx_rx_cycles = 0;
-                    if failure_duration >= OP_MASK_STALE_THRESHOLD {
-                        self.subdevice_op_mask.store(0, Relaxed);
-                        self.all_subdevices_operational.store(false, Relaxed);
+                    let outcome = failure_tracker.record_failure(Instant::now(), &error);
+                    if outcome.mark_op_mask_stale {
+                        SubdeviceOpState::mark_stale(
+                            &self.all_subdevices_operational,
+                            &self.subdevice_op_mask,
+                        );
                     }
                     // The client may have dropped its handle, which is no reason to stop,
                     // so send results are ignored below.
@@ -842,29 +665,22 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                         let _ = self.op_error_tx.send(OpCycleError {
                             cycle: self.cycle.load(Relaxed),
                             failure: OpCycleFailure::TxRxThreadExited(reason.clone()),
-                            consecutive_failures,
-                            failure_duration,
+                            consecutive_failures: outcome.consecutive_failures,
+                            failure_duration: outcome.failure_duration,
                             fatal: true,
                         });
                         tracing::error!("TX/RX thread stopped in OP: {reason}");
                         return Err(EthercatErr::TxRxThreadExited(reason));
                     }
 
-                    let fatal = should_abort_op_cycle(
-                        &error,
-                        consecutive_failures,
-                        self.current_config.max_consecutive_tx_rx_failures,
-                        failure_duration,
-                        self.current_config.max_consecutive_failure_duration,
-                    );
                     let _ = self.op_error_tx.send(OpCycleError {
                         cycle: self.cycle.load(Relaxed),
                         failure: OpCycleFailure::TxRx(error.clone()),
-                        consecutive_failures,
-                        failure_duration,
-                        fatal,
+                        consecutive_failures: outcome.consecutive_failures,
+                        failure_duration: outcome.failure_duration,
+                        fatal: outcome.fatal,
                     });
-                    if fatal {
+                    if outcome.fatal {
                         // Keep the failure in the transition log, like every other one
                         let _ = self
                             .record(
@@ -876,7 +692,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                             .await;
                         return Err(EthercatErr::TxRxFailed {
                             error,
-                            consecutive_failures,
+                            consecutive_failures: outcome.consecutive_failures,
                         });
                     }
 
@@ -923,26 +739,13 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                             &subdevice_identities[..group_device_count],
                             cycle_start,
                         );
-                        while let Some(event) = op_ramp_recovery.take_event() {
-                            if let RecoveryEvent::Recovered {
-                                index,
-                                attempts_in_window,
-                                downtime,
-                                last_status_code,
-                            } = event
-                            {
-                                let addr = subdevice_addresses[index];
-                                tracing::debug!(
-                                    device_address = format_args!("{addr:#06x}"),
-                                    attempts_in_window,
-                                    downtime_ms = downtime.as_millis() as u64,
-                                    ?last_status_code,
-                                    "subdevice recovered to OP during startup ramp"
-                                );
-                            }
-                        }
+                        drain_recovery_events(
+                            &mut op_ramp_recovery,
+                            &subdevice_addresses[..group_device_count],
+                            true,
+                        );
                         if op_ramp_recovery.has_active_work()
-                            && stable_tx_rx_cycles >= required_stable_cycles
+                            && failure_tracker.is_stable_for_recovery()
                         {
                             service_op_recovery(
                                 &mut op_ramp_recovery,
@@ -974,71 +777,25 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 }
             }
 
-            let all_op = response.all_op();
-            let op_mask = compute_subdevice_op_mask(
+            let all_op = op_state.observe_and_publish(
                 &response.subdevice_states,
                 &subdevice_addresses[..group_device_count],
+                response.all_op(),
+                cycle_start,
+                &self.all_subdevices_operational,
+                &self.subdevice_op_mask,
             );
-            self.all_subdevices_operational.store(all_op, Relaxed);
-            self.subdevice_op_mask.store(op_mask, Relaxed);
-
-            if !all_op && !op_drop_logged {
-                op_drop_logged = true;
-                op_lost_since = Some(cycle_start);
-                tracing::error!(
-                    states = ?response.subdevice_states,
-                    "one or more EtherCAT subdevices left OP during cyclic exchange"
-                );
-            } else if all_op {
-                op_drop_logged = false;
-                if let Some(since) = op_lost_since.take() {
-                    tracing::debug!(
-                        not_all_op_ms =
-                            cycle_start.saturating_duration_since(since).as_millis() as u64,
-                        "all EtherCAT subdevices back in OP"
-                    );
-                }
-            }
             if !all_op || op_recovery.has_non_idle_slots() {
                 op_recovery.observe_states(
                     &response.subdevice_states,
                     &subdevice_identities[..group_device_count],
                     cycle_start,
                 );
-                while let Some(event) = op_recovery.take_event() {
-                    match event {
-                        RecoveryEvent::Recovered {
-                            index,
-                            attempts_in_window,
-                            downtime,
-                            last_status_code,
-                        } => {
-                            let addr = subdevice_addresses[index];
-                            tracing::debug!(
-                                device_address = format_args!("{addr:#06x}"),
-                                attempts_in_window,
-                                downtime_ms = downtime.as_millis() as u64,
-                                ?last_status_code,
-                                "subdevice recovered to OP"
-                            );
-                        }
-                        RecoveryEvent::NonTargetLockedOut {
-                            index,
-                            state,
-                            vendor_id,
-                            product_id,
-                        } => {
-                            let addr = subdevice_addresses[index];
-                            tracing::warn!(
-                                device_address = format_args!("{addr:#06x}"),
-                                %state,
-                                vendor_id = format_args!("{vendor_id:#06x}"),
-                                product_id = format_args!("{product_id:#010x}"),
-                                "subdevice left OP and is outside op_recovery identity allowlist"
-                            );
-                        }
-                    }
-                }
+                drain_recovery_events(
+                    &mut op_recovery,
+                    &subdevice_addresses[..group_device_count],
+                    false,
+                );
             }
 
             match self.input_producer.input_buffer_mut() {
@@ -1066,7 +823,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             let did_diag_io = self.service_diagnostic_request(maindevice).await;
             if !did_diag_io
                 && op_recovery.has_active_work()
-                && stable_tx_rx_cycles >= required_stable_cycles
+                && failure_tracker.is_stable_for_recovery()
             {
                 service_op_recovery(
                     &mut op_recovery,
@@ -1277,9 +1034,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_subdevice_op_mask, panic_message, should_abort_op_cycle};
+    use super::panic_message;
     use std::panic::catch_unwind;
-    use std::time::Duration;
 
     #[test]
     fn panic_message_reads_str_and_string_payloads() {
@@ -1291,80 +1047,5 @@ mod tests {
 
         let payload = catch_unwind(|| std::panic::panic_any(7u32)).unwrap_err();
         assert_eq!(panic_message(payload.as_ref()), "non-string panic payload");
-    }
-
-    #[test]
-    fn should_abort_op_cycle_respects_retryability_count_and_wall_clock_duration() {
-        use ethercrab::error::{Error, TimeoutError};
-        let timeout_err = Error::Timeout(TimeoutError::Pdu);
-        let cap = Some(Duration::from_secs(3));
-
-        assert!(!should_abort_op_cycle(
-            &timeout_err,
-            250,
-            3000,
-            Duration::from_millis(2999),
-            cap
-        ));
-        assert!(should_abort_op_cycle(
-            &timeout_err,
-            250,
-            3000,
-            Duration::from_millis(3000),
-            cap
-        ));
-        assert!(should_abort_op_cycle(
-            &timeout_err,
-            3001,
-            3000,
-            Duration::from_millis(500),
-            cap
-        ));
-        assert!(should_abort_op_cycle(
-            &Error::StateTransition,
-            1,
-            3000,
-            Duration::from_millis(1),
-            cap
-        ));
-        assert!(should_abort_op_cycle(
-            &Error::SendFrame,
-            1,
-            3000,
-            Duration::from_millis(1),
-            cap
-        ));
-        assert!(!should_abort_op_cycle(
-            &timeout_err,
-            5,
-            5,
-            Duration::from_secs(10),
-            None
-        ));
-    }
-
-    #[test]
-    fn compute_subdevice_op_mask_tracks_station_addresses_and_ignores_out_of_range() {
-        use ethercrab::SubDeviceState;
-
-        assert_eq!(crate::subdevice_op_bit(0x0fff), None);
-        assert_eq!(crate::subdevice_op_bit(0x1000), Some(1 << 0));
-        assert_eq!(crate::subdevice_op_bit(0x1004), Some(1 << 4));
-        assert_eq!(crate::subdevice_op_bit(0x1020), None);
-
-        let states = [
-            SubDeviceState::Op,
-            SubDeviceState::Op,
-            SubDeviceState::Op,
-            SubDeviceState::SafeOp,
-            SubDeviceState::Op,
-            SubDeviceState::Op,
-        ];
-        let addrs = [0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x2000];
-        let mask = compute_subdevice_op_mask(&states, &addrs);
-        assert_eq!(mask, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4));
-        assert!(!crate::is_subdevice_operational_in_mask(mask, 0x1003));
-        assert!(crate::is_subdevice_operational_in_mask(mask, 0x1004));
-        assert!(!crate::is_subdevice_operational_in_mask(mask, 0x2000));
     }
 }
