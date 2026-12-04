@@ -597,6 +597,13 @@ impl SerialInterfaceDevice for EL6021 {
 
         false
     }
+
+    fn serial_interface_reset_init(&mut self, _port: usize) {
+        self.initialized = false;
+        if let Some(rxpdo) = &mut self.rxpdo.com_rx_pdo_map_22_byte {
+            rxpdo.control.init_request = false;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -657,6 +664,95 @@ mod tests {
                 (i + 1) as u8
             );
         }
+    }
+
+    #[test]
+    fn serial_interface_reset_init_forces_full_hardware_rehandshake() {
+        let mut dev = EL6021::new();
+
+        // First initialization handshake.
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(
+            dev.rxpdo
+                .com_rx_pdo_map_22_byte
+                .as_ref()
+                .unwrap()
+                .control
+                .init_request
+        );
+
+        dev.txpdo
+            .com_tx_pdo_map_22_byte
+            .as_mut()
+            .unwrap()
+            .status
+            .init_accepted = true;
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(
+            !dev.rxpdo
+                .com_rx_pdo_map_22_byte
+                .as_ref()
+                .unwrap()
+                .control
+                .init_request
+        );
+
+        dev.txpdo
+            .com_tx_pdo_map_22_byte
+            .as_mut()
+            .unwrap()
+            .status
+            .init_accepted = false;
+        dev.txpdo
+            .com_tx_pdo_map_22_byte
+            .as_mut()
+            .unwrap()
+            .status
+            .receive_request = false;
+        assert!(dev.serial_interface_initialize(0));
+
+        // Resetting init forces a real second init_request handshake rather than returning true immediately.
+        dev.serial_interface_reset_init(0);
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(
+            dev.rxpdo
+                .com_rx_pdo_map_22_byte
+                .as_ref()
+                .unwrap()
+                .control
+                .init_request
+        );
+
+        dev.txpdo
+            .com_tx_pdo_map_22_byte
+            .as_mut()
+            .unwrap()
+            .status
+            .init_accepted = true;
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(
+            !dev.rxpdo
+                .com_rx_pdo_map_22_byte
+                .as_ref()
+                .unwrap()
+                .control
+                .init_request
+        );
+
+        dev.txpdo
+            .com_tx_pdo_map_22_byte
+            .as_mut()
+            .unwrap()
+            .status
+            .init_accepted = false;
+        dev.txpdo
+            .com_tx_pdo_map_22_byte
+            .as_mut()
+            .unwrap()
+            .status
+            .receive_request = true;
+        assert!(dev.serial_interface_initialize(0));
+        assert!(dev.has_messages_last_toggle);
     }
 }
 

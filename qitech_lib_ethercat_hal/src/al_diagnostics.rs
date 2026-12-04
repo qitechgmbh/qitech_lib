@@ -387,10 +387,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     }
 
     /// Answer at most one pending diagnostic read. Called from every state arm; the one-per-
-    /// iteration cap keeps a busy client from starving the OP loop.
-    pub(crate) async fn service_diagnostic_request(&self, maindevice: &MainDevice<'_>) {
+    /// iteration cap keeps a busy client from starving the OP loop. Returns `true` if a request
+    /// was serviced on this call.
+    pub(crate) async fn service_diagnostic_request(&self, maindevice: &MainDevice<'_>) -> bool {
         let Ok(request) = self.diagnostic_channel.try_recv() else {
-            return;
+            return false;
         };
 
         match request {
@@ -412,6 +413,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     response_channel.send(DiagnosticResponse::AlStatusSnapshotResponse(statuses));
             }
         }
+        true
     }
 }
 

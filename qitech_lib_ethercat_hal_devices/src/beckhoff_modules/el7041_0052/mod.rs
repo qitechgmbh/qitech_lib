@@ -19,6 +19,8 @@ use qitech_lib_ethercat_hal::{
 pub mod coe;
 pub mod pdo;
 
+const ERROR_RESET_PERIOD_CYCLES: u8 = 50;
+
 #[derive(EthercatDevice, Clone, Debug)]
 pub struct EL7041_0052 {
     pub txpdo: pdo::EL7041_0052TxPdo,
@@ -29,7 +31,7 @@ pub struct EL7041_0052 {
     pub counter_wrapper: CounterWrapperU16U128,
     bus_operational: bool,
     manual_reset: bool,
-    error_reset_pulse: bool,
+    error_reset_cycle: u8,
 }
 
 impl NewEthercatDevice for EL7041_0052 {
@@ -42,7 +44,7 @@ impl NewEthercatDevice for EL7041_0052 {
             counter_wrapper: CounterWrapperU16U128::new(),
             bus_operational: true,
             manual_reset: false,
-            error_reset_pulse: false,
+            error_reset_cycle: 0,
         }
     }
 }
@@ -85,13 +87,17 @@ impl EthercatDeviceProcessing for EL7041_0052 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        // Beckhoff 7010:02 triggers on rising edges; toggle on persistent errors and preserve manual reset.
-        if stm_status.error {
-            self.error_reset_pulse = !self.error_reset_pulse;
+        // Beckhoff 7010:02 triggers on rising edges; pulse 1 cycle every 50 cycles (~20 Hz)
+        // on persistent errors while preserving explicit manual reset.
+        let auto_reset = if stm_status.error {
+            let pulse = self.error_reset_cycle == 0;
+            self.error_reset_cycle = (self.error_reset_cycle + 1) % ERROR_RESET_PERIOD_CYCLES;
+            pulse
         } else {
-            self.error_reset_pulse = false;
-        }
-        stm_control.reset = self.manual_reset || self.error_reset_pulse;
+            self.error_reset_cycle = 0;
+            false
+        };
+        stm_control.reset = self.manual_reset || auto_reset;
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -428,11 +434,20 @@ mod tests {
         let mut buf = [0u8; 8];
         dev.txpdo.stm_status.as_mut().unwrap().error = true;
 
-        for expected_bit in [0x03u8, 0x01, 0x03, 0x01] {
+        for cycle in 0..=ERROR_RESET_PERIOD_CYCLES {
             dev.output_pre_process().unwrap();
             buf.fill(0);
             dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-            assert_eq!(buf[4] & 0x03, expected_bit);
+            let expected = if cycle == 0 || cycle == ERROR_RESET_PERIOD_CYCLES {
+                0x03u8
+            } else {
+                0x01u8
+            };
+            assert_eq!(
+                buf[4] & 0x03,
+                expected,
+                "unexpected reset bit at cycle {cycle}"
+            );
         }
 
         dev.txpdo.stm_status.as_mut().unwrap().error = false;

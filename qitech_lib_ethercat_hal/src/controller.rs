@@ -829,7 +829,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     consecutive_failures = consecutive_failures.saturating_add(1);
                     let failure_duration = first_failure_at.map_or(Duration::ZERO, |t| t.elapsed());
                     stable_tx_rx_cycles = 0;
-                    if failure_duration >= OP_MASK_STALE_THRESHOLD || consecutive_failures >= 2 {
+                    if failure_duration >= OP_MASK_STALE_THRESHOLD {
                         self.subdevice_op_mask.store(0, Relaxed);
                         self.all_subdevices_operational.store(false, Relaxed);
                     }
@@ -1063,8 +1063,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
             // Inside the window already reserved for the client side, so a
             // register read costs the cycle nothing it was going to use.
-            self.service_diagnostic_request(maindevice).await;
-            if op_recovery.has_active_work() && stable_tx_rx_cycles >= required_stable_cycles {
+            let did_diag_io = self.service_diagnostic_request(maindevice).await;
+            if !did_diag_io
+                && op_recovery.has_active_work()
+                && stable_tx_rx_cycles >= required_stable_cycles
+            {
                 service_op_recovery(
                     &mut op_recovery,
                     maindevice,

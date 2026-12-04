@@ -141,6 +141,9 @@ enum SlotPhase {
     WaitingForOp {
         requested_at: Instant,
     },
+    BudgetLockedOut {
+        until: Instant,
+    },
     LockedOut,
     NonTargetLockedOut,
 }
@@ -205,7 +208,10 @@ impl OpRecoveryTracker {
             slot.pending_event.is_some()
                 || !matches!(
                     slot.phase,
-                    SlotPhase::Idle | SlotPhase::LockedOut | SlotPhase::NonTargetLockedOut
+                    SlotPhase::Idle
+                        | SlotPhase::BudgetLockedOut { .. }
+                        | SlotPhase::LockedOut
+                        | SlotPhase::NonTargetLockedOut
                 )
         })
     }
@@ -221,7 +227,9 @@ impl OpRecoveryTracker {
         self.slots.get(index).is_some_and(|slot| {
             matches!(
                 slot.phase,
-                SlotPhase::LockedOut | SlotPhase::NonTargetLockedOut
+                SlotPhase::BudgetLockedOut { .. }
+                    | SlotPhase::LockedOut
+                    | SlotPhase::NonTargetLockedOut
             )
         })
     }
@@ -259,6 +267,8 @@ impl OpRecoveryTracker {
                             last_status_code: slot.last_status_code,
                         });
                         slot.phase = SlotPhase::Idle;
+                        slot.attempts = [None; MAX_TRACKED_ATTEMPTS];
+                        slot.next_attempt_slot = 0;
                         slot.inspect_failures = 0;
                         slot.dropped_at = None;
                         slot.last_status_code = None;
@@ -293,6 +303,10 @@ impl OpRecoveryTracker {
                     if now.saturating_duration_since(requested_at)
                         >= self.config.op_confirm_timeout =>
                 {
+                    slot.phase = SlotPhase::NeedInspectStatus { earliest: now };
+                }
+                SlotPhase::BudgetLockedOut { until } if now >= until => {
+                    slot.inspect_failures = 0;
                     slot.phase = SlotPhase::NeedInspectStatus { earliest: now };
                 }
                 _ => {}
@@ -405,7 +419,9 @@ impl OpRecoveryTracker {
         slot.inspect_failures = 0;
         let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
         if slot.attempts_in_window(now, self.config.window) >= max_attempts {
-            slot.phase = SlotPhase::LockedOut;
+            slot.phase = SlotPhase::BudgetLockedOut {
+                until: now + self.config.window,
+            };
             return InspectDecision::LockedOut {
                 state,
                 error_flag: false,
@@ -467,7 +483,9 @@ impl OpRecoveryTracker {
 
         let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
         if slot.attempts_in_window(now, self.config.window) >= max_attempts {
-            slot.phase = SlotPhase::LockedOut;
+            slot.phase = SlotPhase::BudgetLockedOut {
+                until: now + self.config.window,
+            };
             return InspectDecision::LockedOut {
                 state: Some(SubDeviceState::SafeOp),
                 error_flag: true,
@@ -504,7 +522,9 @@ impl OpRecoveryTracker {
             slot.record_attempt(now);
             let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
             if slot.attempts_in_window(now, self.config.window) >= max_attempts {
-                slot.phase = SlotPhase::LockedOut;
+                slot.phase = SlotPhase::BudgetLockedOut {
+                    until: now + self.config.window,
+                };
             } else {
                 slot.phase = SlotPhase::NeedInspectStatus {
                     earliest: now + self.config.step_interval,
@@ -844,8 +864,12 @@ mod tests {
                 }
             );
             tracker.on_write_result(0, false, true, t_op);
-            tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t_op);
-            let _ = tracker.take_event();
+            // Subdevice stays in SafeOp past op_confirm_timeout -> next attempt without reaching Op.
+            tracker.observe_states(
+                &[SubDeviceState::SafeOp],
+                &[EL7031_ID],
+                t_op + Duration::from_millis(1000),
+            );
         }
 
         let t_trip = t0 + Duration::from_secs(30);
@@ -862,9 +886,10 @@ mod tests {
         assert!(tracker.is_locked_out(0));
         assert_eq!(tracker.next_action(t_trip), None);
 
-        let t_later = t0 + Duration::from_secs(90);
-        tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t_later);
+        // After window (60s) expires from t_trip, BudgetLockedOut automatically cools down without needing Op.
+        let t_later = t_trip + Duration::from_secs(61);
         tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t_later);
+        assert!(!tracker.is_locked_out(0));
         assert_eq!(
             tracker.on_inspect_status_result(0, Ok(0x0014), t_later),
             InspectDecision::NeedsCode {
@@ -1007,16 +1032,15 @@ mod tests {
         let mut tracker = tracker_for_el70xx();
         let t0 = Instant::now();
 
+        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t0);
         for i in 0..3u64 {
-            let t = t0 + Duration::from_secs(i);
+            let t = t0 + Duration::from_secs(i * 2);
             tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t);
             let _ = tracker.on_inspect_status_result(0, Ok(0x0004), t);
             tracker.on_write_result(0, false, true, t);
-            tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t);
-            let _ = tracker.take_event();
         }
 
-        let t_lock = t0 + Duration::from_secs(5);
+        let t_lock = t0 + Duration::from_secs(6);
         tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t_lock);
         let decision = tracker.on_inspect_status_result(0, Ok(0x0004), t_lock);
         assert!(matches!(decision, InspectDecision::LockedOut { .. }));
@@ -1024,7 +1048,7 @@ mod tests {
         assert!(!tracker.has_active_work());
         assert!(tracker.has_non_idle_slots());
 
-        let t_op = t0 + Duration::from_secs(6);
+        let t_op = t0 + Duration::from_secs(7);
         tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t_op);
         assert!(!tracker.is_locked_out(0));
         assert!(matches!(
@@ -1033,10 +1057,105 @@ mod tests {
         ));
         assert!(!tracker.has_non_idle_slots());
 
-        let t_next = t0 + Duration::from_secs(70);
+        let t_next = t0 + Duration::from_secs(8);
         tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t_next);
         assert_eq!(
             tracker.next_action(t_next),
+            Some(RecoveryAction::InspectStatus { index: 0 })
+        );
+    }
+
+    #[test]
+    fn recovered_clears_attempt_budget_for_subsequent_dropout() {
+        let mut tracker = tracker_for_el70xx();
+        let t0 = Instant::now();
+
+        // First dropout burns all 3 attempts before recovering to Op.
+        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t0);
+        for i in 0..3u64 {
+            let t = t0 + Duration::from_secs(i * 2);
+            tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t);
+            let _ = tracker.on_inspect_status_result(0, Ok(0x0004), t);
+            tracker.on_write_result(0, false, true, t);
+        }
+        let t_rec = t0 + Duration::from_secs(5);
+        tracker.observe_states(&[SubDeviceState::Op], &[EL7031_ID], t_rec);
+        assert!(matches!(
+            tracker.take_event(),
+            Some(RecoveryEvent::Recovered {
+                attempts_in_window: 3,
+                ..
+            })
+        ));
+
+        // Second dropout 2s later still has a fresh 3-attempt budget.
+        let t2 = t0 + Duration::from_secs(7);
+        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t2);
+        let decision = tracker.on_inspect_status_result(0, Ok(0x0004), t2);
+        assert!(matches!(decision, InspectDecision::NeedsOpRequest { .. }));
+        assert!(!tracker.is_locked_out(0));
+    }
+
+    #[test]
+    fn budget_lockout_exits_after_window_while_fatal_al_lockout_stays_permanent() {
+        let mut tracker = tracker_for_el70xx();
+        let t0 = Instant::now();
+
+        // Slot 0: exhaust circuit-breaker budget without reaching Op.
+        tracker.observe_states(
+            &[SubDeviceState::SafeOp, SubDeviceState::SafeOp],
+            &[EL7031_ID, EL7031_ID],
+            t0,
+        );
+        for i in 0..3u64 {
+            let t = t0 + Duration::from_secs(i * 2);
+            tracker.observe_states(
+                &[SubDeviceState::SafeOp, SubDeviceState::SafeOp],
+                &[EL7031_ID, EL7031_ID],
+                t,
+            );
+            let _ = tracker.on_inspect_status_result(0, Ok(0x0004), t);
+            tracker.on_write_result(0, false, true, t);
+        }
+        let t_lock = t0 + Duration::from_secs(6);
+        tracker.observe_states(
+            &[SubDeviceState::SafeOp, SubDeviceState::SafeOp],
+            &[EL7031_ID, EL7031_ID],
+            t_lock,
+        );
+        assert!(matches!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t_lock),
+            InspectDecision::LockedOut { .. }
+        ));
+
+        // Slot 1: non-recoverable fatal AL status code locks out permanently.
+        let _ = tracker.on_inspect_status_result(1, Ok(0x0014), t_lock);
+        assert!(matches!(
+            tracker.on_inspect_code_result(1, Some(AlStatusCode::FatalSyncError), t_lock),
+            InspectDecision::LockedOut { .. }
+        ));
+
+        // Before window expires, both remain locked out.
+        let t_mid = t_lock + Duration::from_secs(30);
+        tracker.observe_states(
+            &[SubDeviceState::SafeOp, SubDeviceState::SafeOp],
+            &[EL7031_ID, EL7031_ID],
+            t_mid,
+        );
+        assert!(tracker.is_locked_out(0));
+        assert!(tracker.is_locked_out(1));
+
+        // After 60s window expires, slot 0 cools down and re-enters InspectStatus; slot 1 stays locked out.
+        let t_cool = t_lock + Duration::from_secs(61);
+        tracker.observe_states(
+            &[SubDeviceState::SafeOp, SubDeviceState::SafeOp],
+            &[EL7031_ID, EL7031_ID],
+            t_cool,
+        );
+        assert!(!tracker.is_locked_out(0));
+        assert!(tracker.is_locked_out(1));
+        assert_eq!(
+            tracker.next_action(t_cool),
             Some(RecoveryAction::InspectStatus { index: 0 })
         );
     }
