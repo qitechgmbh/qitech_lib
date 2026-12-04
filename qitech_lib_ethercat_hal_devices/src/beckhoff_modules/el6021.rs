@@ -669,88 +669,37 @@ mod tests {
     #[test]
     fn serial_interface_reset_init_forces_full_hardware_rehandshake() {
         let mut dev = EL6021::new();
+        let init_req = |d: &EL6021| {
+            d.rxpdo
+                .com_rx_pdo_map_22_byte
+                .as_ref()
+                .unwrap()
+                .control
+                .init_request
+        };
+        let set_status = |d: &mut EL6021, init_accepted: bool, receive_request: bool| {
+            let status = &mut d.txpdo.com_tx_pdo_map_22_byte.as_mut().unwrap().status;
+            status.init_accepted = init_accepted;
+            status.receive_request = receive_request;
+        };
 
         // First initialization handshake.
         assert!(!dev.serial_interface_initialize(0));
-        assert!(
-            dev.rxpdo
-                .com_rx_pdo_map_22_byte
-                .as_ref()
-                .unwrap()
-                .control
-                .init_request
-        );
-
-        dev.txpdo
-            .com_tx_pdo_map_22_byte
-            .as_mut()
-            .unwrap()
-            .status
-            .init_accepted = true;
+        assert!(init_req(&dev));
+        set_status(&mut dev, true, false);
         assert!(!dev.serial_interface_initialize(0));
-        assert!(
-            !dev.rxpdo
-                .com_rx_pdo_map_22_byte
-                .as_ref()
-                .unwrap()
-                .control
-                .init_request
-        );
-
-        dev.txpdo
-            .com_tx_pdo_map_22_byte
-            .as_mut()
-            .unwrap()
-            .status
-            .init_accepted = false;
-        dev.txpdo
-            .com_tx_pdo_map_22_byte
-            .as_mut()
-            .unwrap()
-            .status
-            .receive_request = false;
+        assert!(!init_req(&dev));
+        set_status(&mut dev, false, false);
         assert!(dev.serial_interface_initialize(0));
 
         // Resetting init forces a real second init_request handshake rather than returning true immediately.
         dev.serial_interface_reset_init(0);
         assert!(!dev.serial_interface_initialize(0));
-        assert!(
-            dev.rxpdo
-                .com_rx_pdo_map_22_byte
-                .as_ref()
-                .unwrap()
-                .control
-                .init_request
-        );
-
-        dev.txpdo
-            .com_tx_pdo_map_22_byte
-            .as_mut()
-            .unwrap()
-            .status
-            .init_accepted = true;
+        assert!(init_req(&dev));
+        set_status(&mut dev, true, false);
         assert!(!dev.serial_interface_initialize(0));
-        assert!(
-            !dev.rxpdo
-                .com_rx_pdo_map_22_byte
-                .as_ref()
-                .unwrap()
-                .control
-                .init_request
-        );
-
-        dev.txpdo
-            .com_tx_pdo_map_22_byte
-            .as_mut()
-            .unwrap()
-            .status
-            .init_accepted = false;
-        dev.txpdo
-            .com_tx_pdo_map_22_byte
-            .as_mut()
-            .unwrap()
-            .status
-            .receive_request = true;
+        assert!(!init_req(&dev));
+        set_status(&mut dev, false, true);
         assert!(dev.serial_interface_initialize(0));
         assert!(dev.has_messages_last_toggle);
     }

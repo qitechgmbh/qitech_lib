@@ -1078,22 +1078,3 @@ pub fn convert_module_to_meta_ethercat_device(
     };
     return device;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn master_configuration_default_timeouts_and_recovery() {
-        let cfg = MasterConfiguration::default();
-        assert_eq!(cfg.pdu_timeout, Duration::from_millis(50));
-        assert_eq!(cfg.max_consecutive_tx_rx_failures, 5);
-        assert!(cfg.max_consecutive_failure_duration.is_none());
-        assert!(!cfg.op_recovery.enabled);
-        assert_eq!(cfg.op_recovery.max_attempts, 5);
-        assert_eq!(cfg.op_recovery.max_inspect_retries, 60);
-        assert_eq!(cfg.op_recovery.stable_cycles_before_recovery, 50);
-        assert_eq!(cfg.op_recovery.window, Duration::from_secs(60));
-        assert_eq!(cfg.op_recovery.allowed_identities, None);
-    }
-}

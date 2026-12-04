@@ -446,7 +446,15 @@ mod tests {
     use bitvec::prelude::*;
     use qitech_lib_ethercat_hal::device::EthercatDevice;
 
-    fn make_velocity_device() -> EL7031_0030 {
+    fn ctrl_bits(dev: &mut EL7031_0030) -> u8 {
+        let mut buf = [0u8; 8];
+        dev.output_pre_process().unwrap();
+        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        buf[4] & 0x03
+    }
+
+    #[test]
+    fn output_pre_process_pulses_error_reset_and_preserves_manual_reset() {
         let mut configuration = EL7031_0030Configuration {
             pdo_assignment: EL7031_0030PredefinedPdoAssignment::VelocityControlCompact,
             ..EL7031_0030Configuration::default()
@@ -461,115 +469,38 @@ mod tests {
             manual_reset: false,
             error_reset_cycle: 0,
         };
-        dev.set_output(
-            0,
-            StepperVelocityEL70x1Output {
-                velocity: -456,
-                enable: true,
-                reduce_torque: false,
-                reset: false,
-                set_counter: None,
-            },
-        )
-        .unwrap();
-        dev
-    }
-
-    #[test]
-    fn output_pre_process_single_cycle_error_rearms_reset_bit() {
-        let mut dev = make_velocity_device();
-        let mut buf = [0u8; 8];
+        let out = |reset| StepperVelocityEL70x1Output {
+            velocity: -456,
+            enable: true,
+            reduce_torque: false,
+            reset,
+            set_counter: None,
+        };
+        dev.set_output(0, out(false)).unwrap();
 
         dev.txpdo.stm_status.as_mut().unwrap().error = false;
-        dev.output_pre_process().unwrap();
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-        assert_eq!(buf[4] & 0x03, 0x01);
+        assert_eq!(ctrl_bits(&mut dev), 0x01);
 
         dev.txpdo.stm_status.as_mut().unwrap().error = true;
-        dev.output_pre_process().unwrap();
-        buf.fill(0);
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-        assert_eq!(buf[4] & 0x03, 0x03);
-
-        dev.txpdo.stm_status.as_mut().unwrap().error = false;
-        dev.output_pre_process().unwrap();
-        buf.fill(0);
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-        assert_eq!(buf[4] & 0x03, 0x01);
-        assert_eq!(dev.rxpdo.stm_velocity.as_ref().unwrap().velocity, -456);
-    }
-
-    #[test]
-    fn output_pre_process_persistent_error_pulses_rising_edge() {
-        let mut dev = make_velocity_device();
-        let mut buf = [0u8; 8];
-        dev.txpdo.stm_status.as_mut().unwrap().error = true;
-
         for cycle in 0..=ERROR_RESET_PERIOD_CYCLES {
-            dev.output_pre_process().unwrap();
-            buf.fill(0);
-            dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
             let expected = if cycle == 0 || cycle == ERROR_RESET_PERIOD_CYCLES {
-                0x03u8
+                0x03
             } else {
-                0x01u8
+                0x01
             };
-            assert_eq!(
-                buf[4] & 0x03,
-                expected,
-                "unexpected reset bit at cycle {cycle}"
-            );
+            assert_eq!(ctrl_bits(&mut dev), expected, "cycle {cycle}");
         }
 
         dev.txpdo.stm_status.as_mut().unwrap().error = false;
-        dev.output_pre_process().unwrap();
-        buf.fill(0);
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-        assert_eq!(buf[4] & 0x03, 0x01);
-
+        assert_eq!(ctrl_bits(&mut dev), 0x01);
+        assert_eq!(dev.rxpdo.stm_velocity.as_ref().unwrap().velocity, -456);
         dev.txpdo.stm_status.as_mut().unwrap().error = true;
-        dev.output_pre_process().unwrap();
-        buf.fill(0);
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-        assert_eq!(buf[4] & 0x03, 0x03);
-    }
-
-    #[test]
-    fn output_pre_process_preserves_manual_reset() {
-        let mut dev = make_velocity_device();
-        let mut buf = [0u8; 8];
-
-        dev.set_output(
-            0,
-            StepperVelocityEL70x1Output {
-                velocity: -456,
-                enable: true,
-                reduce_torque: false,
-                reset: true,
-                set_counter: None,
-            },
-        )
-        .unwrap();
+        assert_eq!(ctrl_bits(&mut dev), 0x03);
 
         dev.txpdo.stm_status.as_mut().unwrap().error = false;
-        dev.output_pre_process().unwrap();
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-        assert_eq!(buf[4] & 0x03, 0x03);
-
-        dev.set_output(
-            0,
-            StepperVelocityEL70x1Output {
-                velocity: -456,
-                enable: true,
-                reduce_torque: false,
-                reset: false,
-                set_counter: None,
-            },
-        )
-        .unwrap();
-        dev.output_pre_process().unwrap();
-        buf.fill(0);
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
-        assert_eq!(buf[4] & 0x03, 0x01);
+        dev.set_output(0, out(true)).unwrap();
+        assert_eq!(ctrl_bits(&mut dev), 0x03);
+        dev.set_output(0, out(false)).unwrap();
+        assert_eq!(ctrl_bits(&mut dev), 0x01);
     }
 }

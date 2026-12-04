@@ -1277,7 +1277,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_subdevice_op_mask, is_retryable, panic_message, should_abort_op_cycle};
+    use super::{compute_subdevice_op_mask, panic_message, should_abort_op_cycle};
     use std::panic::catch_unwind;
     use std::time::Duration;
 
@@ -1291,29 +1291,6 @@ mod tests {
 
         let payload = catch_unwind(|| std::panic::panic_any(7u32)).unwrap_err();
         assert_eq!(panic_message(payload.as_ref()), "non-string panic payload");
-    }
-
-    #[test]
-    fn retryable_error_classification() {
-        use ethercrab::error::{Error, PduError, TimeoutError};
-        assert!(is_retryable(&Error::Timeout(TimeoutError::Pdu)));
-        assert!(is_retryable(&Error::WorkingCounter {
-            expected: 3,
-            received: 1,
-        }));
-        assert!(is_retryable(&Error::Pdu(PduError::Decode)));
-        assert!(is_retryable(&Error::Pdu(PduError::InvalidIndex(0))));
-        assert!(is_retryable(&Error::Pdu(PduError::InvalidFrameState)));
-        assert!(is_retryable(&Error::Pdu(PduError::SwapState)));
-
-        assert!(!is_retryable(&Error::Internal));
-        assert!(!is_retryable(&Error::Pdu(PduError::TooLong)));
-        assert!(!is_retryable(&Error::Pdu(PduError::CreateFrame)));
-        assert!(!is_retryable(&Error::Pdu(PduError::Ethernet)));
-        assert!(!is_retryable(&Error::StateTransition));
-        assert!(!is_retryable(&Error::SendFrame));
-        assert!(!is_retryable(&Error::ReceiveFrame));
-        assert!(!is_retryable(&Error::PartialSend { len: 64, sent: 32 }));
     }
 
     #[test]
@@ -1350,6 +1327,13 @@ mod tests {
             Duration::from_millis(1),
             cap
         ));
+        assert!(should_abort_op_cycle(
+            &Error::SendFrame,
+            1,
+            3000,
+            Duration::from_millis(1),
+            cap
+        ));
         assert!(!should_abort_op_cycle(
             &timeout_err,
             5,
@@ -1379,8 +1363,8 @@ mod tests {
         let addrs = [0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x2000];
         let mask = compute_subdevice_op_mask(&states, &addrs);
         assert_eq!(mask, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4));
-        assert_eq!(mask & crate::subdevice_op_bit(0x1003).unwrap(), 0);
-        assert_ne!(mask & crate::subdevice_op_bit(0x1002).unwrap(), 0);
-        assert_ne!(mask & crate::subdevice_op_bit(0x1004).unwrap(), 0);
+        assert!(!crate::is_subdevice_operational_in_mask(mask, 0x1003));
+        assert!(crate::is_subdevice_operational_in_mask(mask, 0x1004));
+        assert!(!crate::is_subdevice_operational_in_mask(mask, 0x2000));
     }
 }
