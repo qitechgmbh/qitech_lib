@@ -128,7 +128,10 @@ fn setup_tx_rx_thread(
             mailbox_response: Duration::from_millis(1000),
         },
         MainDeviceConfig {
-            retry_behaviour: RetryBehaviour::Count(0),
+            // Allow 2 retries with pdu_timeout = 50 ms so single-frame drops or non-RT startup
+            // jitter spikes during init_single_group / into_pre_op_pdi do not abort startup,
+            // while keeping worst-case lost-frame latency at 150 ms (half of legacy 300 ms).
+            retry_behaviour: RetryBehaviour::Count(2),
             dc_static_sync_iterations: 10_000,
         },
     ));
@@ -272,6 +275,100 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+fn should_poll_dc_sync_diff(
+    support: ethercrab::DcSupport,
+    configured_address: u16,
+    dc_ref_address: Option<u16>,
+) -> bool {
+    support.enhanced() && Some(configured_address) != dc_ref_address
+}
+
+enum DcDiffRead {
+    Sample(i32),
+    Unsupported,
+    TransportError,
+}
+
+fn classify_dc_diff_read(result: &Result<u32, ethercrab::error::Error>) -> DcDiffRead {
+    match *result {
+        Ok(value) => {
+            let flag = 0b1u32 << 31;
+            let diff = if value >= flag {
+                -((value & !flag) as i32)
+            } else {
+                value as i32
+            };
+            DcDiffRead::Sample(diff)
+        }
+        // ESCs without register 0x092C (DcSystemTimeDifference) answer with WorkingCounter=0.
+        Err(ethercrab::error::Error::WorkingCounter { .. }) => DcDiffRead::Unsupported,
+        Err(_) => DcDiffRead::TransportError,
+    }
+}
+
+struct DcStaticSyncState {
+    averages: Vec<ExponentialMovingAverage>,
+    valid_samples: u32,
+    last_max_deviation: u32,
+    last_error: Option<String>,
+}
+
+impl DcStaticSyncState {
+    fn new(subdevice_count: usize) -> Self {
+        let mut averages = Vec::with_capacity(subdevice_count);
+        for _ in 0..subdevice_count {
+            averages.push(ExponentialMovingAverage::new(64).expect("Should never fail"));
+        }
+        Self {
+            averages,
+            valid_samples: 0,
+            last_max_deviation: u32::MAX,
+            last_error: None,
+        }
+    }
+
+    fn record_transport_error(&mut self, msg: String) {
+        self.last_error = Some(msg);
+    }
+
+    fn record_window(
+        &mut self,
+        samples: &[(usize, Result<u32, ethercrab::error::Error>)],
+        err_context: impl Fn(usize, &ethercrab::error::Error) -> String,
+    ) -> bool {
+        let mut max_deviation: u32 = 0;
+        let mut sampled_devices: usize = 0;
+        let mut had_read_error = false;
+
+        for (idx, res) in samples {
+            match classify_dc_diff_read(res) {
+                DcDiffRead::Sample(diff) => {
+                    sampled_devices += 1;
+                    let ema_next = self.averages[*idx].next(diff as f64);
+                    max_deviation = max_deviation.max(ema_next.abs() as u32);
+                }
+                DcDiffRead::Unsupported => {}
+                DcDiffRead::TransportError => {
+                    had_read_error = true;
+                    if let Err(err) = res {
+                        self.last_error = Some(err_context(*idx, err));
+                    }
+                }
+            }
+        }
+
+        if !had_read_error {
+            self.valid_samples = self.valid_samples.saturating_add(1);
+            self.last_max_deviation = max_deviation;
+            self.last_error = None;
+            return self.valid_samples >= DC_STATIC_SYNC_MIN_SAMPLES
+                && (sampled_devices == 0 || max_deviation < 300);
+        }
+
+        false
+    }
+}
+
 impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     fn dc_static_sync(
         &mut self,
@@ -283,40 +380,51 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         let rt = get_async_runtime();
         let started = Instant::now();
         let mut sample_window = Instant::now();
-        let mut valid_samples: u32 = 0;
-        let mut last_max_deviation: u32 = u32::MAX;
         let mut cycle_had_error = false;
-        let dc_device_count = group_preop_pdi
+        // Mirrors ethercrab::dc::configure_dc: the first subdevice with dc_support().any()
+        // is the DC reference clock (and has no DcSystemTimeDifference follower offset).
+        let dc_ref_address = group_preop_pdi
             .iter(main_device)
-            .filter(|s| s.dc_support() != ethercrab::DcSupport::None)
-            .count();
-        let mut averages = Vec::with_capacity(group_preop_pdi.len());
-        for _ in 0..group_preop_pdi.len() {
-            averages.push(ExponentialMovingAverage::new(64).expect("Should never fail"));
-        }
+            .find(|s| s.dc_support().any())
+            .map(|s| s.configured_address());
+        let subdevices_meta: Vec<(u16, String, bool)> = group_preop_pdi
+            .iter(main_device)
+            .map(|s| {
+                let addr = s.configured_address();
+                let poll = should_poll_dc_sync_diff(s.dc_support(), addr, dc_ref_address);
+                (addr, s.name().to_string(), poll)
+            })
+            .collect();
+        let mut sync_state = DcStaticSyncState::new(subdevices_meta.len());
+        let mut readings = Vec::with_capacity(subdevices_meta.len());
 
         loop {
             if let Some(reason) = self.take_tx_rx_thread_exit() {
                 return Err(EthercatErr::TxRxThreadExited(reason));
             }
             if started.elapsed() >= DC_STATIC_SYNC_TIMEOUT {
+                let err_suffix = sync_state
+                    .last_error
+                    .as_deref()
+                    .map(|e| format!(", last_error={e}"))
+                    .unwrap_or_default();
                 return rt.block_on(self.record(
                     EtherCATTransition::ConfigureDcSync,
                     main_device,
                     started,
                     Err::<PreopPdiNoDcGroup, _>(format!(
-                        "dc_static_sync timed out after {}s (valid_samples={valid_samples}, last_max_deviation={last_max_deviation})",
-                        DC_STATIC_SYNC_TIMEOUT.as_secs()
+                        "dc_static_sync timed out after {}s (valid_samples={}, last_max_deviation={}{err_suffix})",
+                        DC_STATIC_SYNC_TIMEOUT.as_secs(),
+                        sync_state.valid_samples,
+                        sync_state.last_max_deviation,
                     )),
                 ));
             }
 
             let deadline = Instant::now() + Duration::from_micros(cycle_time);
-            if rt
-                .block_on(group_preop_pdi.tx_rx_sync_system_time(main_device))
-                .is_err()
-            {
+            if let Err(err) = rt.block_on(group_preop_pdi.tx_rx_sync_system_time(main_device)) {
                 cycle_had_error = true;
+                sync_state.record_transport_error(format!("tx_rx_sync_system_time: {err}"));
             }
             if sample_window.elapsed() >= Duration::from_millis(25) {
                 sample_window = Instant::now();
@@ -326,41 +434,21 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     continue;
                 }
 
-                let mut max_deviation: u32 = 0;
-                let mut valid_dc_devices: usize = 0;
-                let mut had_read_error = false;
-                for (s1, ema) in group_preop_pdi.iter(main_device).zip(averages.iter_mut()) {
-                    if s1.dc_support() == ethercrab::DcSupport::None {
+                readings.clear();
+                for (idx, s1) in group_preop_pdi.iter(main_device).enumerate() {
+                    if !subdevices_meta[idx].2 {
                         continue;
                     }
-                    match rt
-                        .block_on(s1.register_read::<u32>(RegisterAddress::DcSystemTimeDifference))
-                    {
-                        Ok(value) => {
-                            let flag = 0b1u32 << 31;
-                            let diff = if value >= flag {
-                                -((value & !flag) as i32)
-                            } else {
-                                value as i32
-                            };
-                            valid_dc_devices += 1;
-                            let ema_next = ema.next(diff as f64);
-                            max_deviation = max_deviation.max(ema_next.abs() as u32);
-                        }
-                        Err(_) => {
-                            had_read_error = true;
-                        }
-                    }
+                    let res = rt
+                        .block_on(s1.register_read::<u32>(RegisterAddress::DcSystemTimeDifference));
+                    readings.push((idx, res));
                 }
 
-                if !had_read_error && valid_dc_devices == dc_device_count {
-                    valid_samples = valid_samples.saturating_add(1);
-                    last_max_deviation = max_deviation;
-                    if valid_samples >= DC_STATIC_SYNC_MIN_SAMPLES
-                        && (dc_device_count == 0 || max_deviation < 300)
-                    {
-                        break;
-                    }
+                if sync_state.record_window(&readings, |idx, err| {
+                    let (addr, ref name, _) = subdevices_meta[idx];
+                    format!("subdevice {addr:#06x} ({name}): {err}")
+                }) {
+                    break;
                 }
             }
             spinner.sleep_until(deadline);
@@ -1034,7 +1122,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
 #[cfg(test)]
 mod tests {
-    use super::panic_message;
+    use super::{
+        DC_STATIC_SYNC_MIN_SAMPLES, DcStaticSyncState, panic_message, should_poll_dc_sync_diff,
+    };
+    use ethercrab::DcSupport;
+    use ethercrab::error::{Error, TimeoutError};
     use std::panic::catch_unwind;
 
     #[test]
@@ -1047,5 +1139,72 @@ mod tests {
 
         let payload = catch_unwind(|| std::panic::panic_any(7u32)).unwrap_err();
         assert_eq!(panic_message(payload.as_ref()), "non-string panic payload");
+    }
+
+    #[test]
+    fn dc_static_sync_skips_ref_and_wkc_unsupported_and_converges_on_signed_diffs() {
+        let dc_ref = Some(0x1000);
+        // EK1100 (RefOnly / ref clock), another Bits64 acting as ref, and EL2002 (None) are skipped.
+        assert!(!should_poll_dc_sync_diff(
+            DcSupport::RefOnly,
+            0x1000,
+            dc_ref
+        ));
+        assert!(!should_poll_dc_sync_diff(DcSupport::Bits64, 0x1000, dc_ref));
+        assert!(!should_poll_dc_sync_diff(DcSupport::None, 0x1001, dc_ref));
+        // Downstream enhanced DC sync followers are polled.
+        assert!(should_poll_dc_sync_diff(DcSupport::Bits64, 0x1002, dc_ref));
+        assert!(should_poll_dc_sync_diff(DcSupport::Bits32, 0x1004, dc_ref));
+
+        let mut state = DcStaticSyncState::new(5);
+        for window in 1..=DC_STATIC_SYNC_MIN_SAMPLES {
+            let samples = vec![
+                (
+                    2,
+                    Err(Error::WorkingCounter {
+                        expected: 1,
+                        received: 0,
+                    }),
+                ),
+                (3, Ok(40)),
+                (4, Ok((1u32 << 31) | 50)),
+            ];
+            let converged = state.record_window(&samples, |idx, err| format!("{idx}: {err}"));
+            assert_eq!(converged, window == DC_STATIC_SYNC_MIN_SAMPLES);
+        }
+        assert_eq!(state.valid_samples, DC_STATIC_SYNC_MIN_SAMPLES);
+        assert!(state.last_max_deviation < 300);
+        assert_eq!(state.last_error, None);
+    }
+
+    #[test]
+    fn dc_static_sync_rejects_high_negative_deviation_and_transport_timeouts() {
+        let mut state = DcStaticSyncState::new(2);
+        // Sign-magnitude -500 ns exceeds <300 ns threshold across all 8 windows.
+        for _ in 0..DC_STATIC_SYNC_MIN_SAMPLES {
+            let samples = vec![(0, Ok((1u32 << 31) | 500))];
+            assert!(!state.record_window(&samples, |idx, err| format!("{idx}: {err}")));
+        }
+        assert_eq!(state.valid_samples, DC_STATIC_SYNC_MIN_SAMPLES);
+        assert!(state.last_max_deviation >= 300);
+
+        // Transport errors must stall sample count and record failing subdevice context.
+        let timeout_samples = vec![(1, Err(Error::Timeout(TimeoutError::Pdu)))];
+        assert!(!state.record_window(&timeout_samples, |idx, err| {
+            format!("subdevice #{idx} (EL7031): {err}")
+        }));
+        assert_eq!(state.valid_samples, DC_STATIC_SYNC_MIN_SAMPLES);
+        assert!(
+            state
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("subdevice #1 (EL7031)"))
+        );
+
+        // A clean low-deviation window on subdevice #1 clears last_error and converges.
+        let clean_samples = vec![(1, Ok(20))];
+        assert!(state.record_window(&clean_samples, |idx, err| format!("{idx}: {err}")));
+        assert_eq!(state.valid_samples, DC_STATIC_SYNC_MIN_SAMPLES + 1);
+        assert_eq!(state.last_error, None);
     }
 }
