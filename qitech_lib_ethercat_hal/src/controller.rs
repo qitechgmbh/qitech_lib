@@ -129,7 +129,7 @@ fn setup_tx_rx_thread(
     let maindevice = Some(MainDevice::new(
         pdu,
         Timeouts {
-            state_transition: Duration::from_millis(20000),
+            state_transition: Duration::from_millis(5000),
             pdu: pdu_timeout,
             eeprom: Duration::from_millis(100),
             wait_loop_delay: Duration::from_millis(0),
@@ -484,9 +484,12 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         group: &PreopPdiNoDcGroup,
         target: Duration,
     ) {
+        const DEFAULT_WATCHDOG: Duration = Duration::from_millis(100);
+
         for subdevice in group.iter(maindevice) {
             let addr = subdevice.configured_address();
             let name = subdevice.name();
+            let is_el70xx = name.starts_with("EL70");
             let divider = Command::fprd(addr, ESC_REG_WATCHDOG_DIVIDER)
                 .receive::<u16>(maindevice)
                 .await
@@ -495,7 +498,22 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 .receive::<u16>(maindevice)
                 .await
                 .ok();
-            let ticks = watchdog_ticks_for_duration(target, divider);
+            let effective_target = if is_el70xx { target } else { DEFAULT_WATCHDOG };
+            let ticks = watchdog_ticks_for_duration(effective_target, divider);
+
+            // Only override EL70xx stepper terminals; restore non-EL70xx terminals to 100ms
+            // if a previous run left a non-default value in ESC RAM.
+            if !is_el70xx && prev_ticks == Some(ticks) {
+                tracing::info!(
+                    device_address = format_args!("{addr:#06x}"),
+                    name,
+                    divider,
+                    ?prev_ticks,
+                    "keeping non-EL70xx ESC SyncManager watchdog at default 100ms"
+                );
+                continue;
+            }
+
             match Command::fpwr(addr, ESC_REG_SM_WATCHDOG)
                 .send_receive::<u16>(maindevice, ticks)
                 .await
@@ -508,11 +526,12 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     tracing::info!(
                         device_address = format_args!("{addr:#06x}"),
                         name,
+                        is_el70xx,
                         divider,
                         ?prev_ticks,
                         written_ticks = ticks,
                         ?readback_ticks,
-                        target_ms = target.as_millis() as u64,
+                        target_ms = effective_target.as_millis() as u64,
                         "configured ESC SyncManager watchdog"
                     );
                 }
@@ -521,7 +540,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                         device_address = format_args!("{addr:#06x}"),
                         name,
                         %err,
-                        target_ms = target.as_millis() as u64,
+                        target_ms = effective_target.as_millis() as u64,
                         "failed to write ESC SyncManager watchdog register (0x0420)"
                     );
                 }
