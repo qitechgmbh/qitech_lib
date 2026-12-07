@@ -925,6 +925,10 @@ pub struct MasterConfiguration {
     pub max_consecutive_failure_duration: Option<Duration>,
     /// Global EtherCrab PDU timeout used for cyclic and non-cyclic exchanges.
     pub pdu_timeout: Duration,
+    /// Optional ESC SyncManager Process Data Watchdog timeout (ESC register `0x0420`).
+    /// When `Some`, written to subdevices before SafeOp/OP and also used as the minimum
+    /// `OP_MASK_STALE_THRESHOLD` so host-side recovery waits for the configured watchdog.
+    pub sync_manager_watchdog: Option<Duration>,
     /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
     pub op_recovery: OpRecoveryConfig,
 }
@@ -941,6 +945,7 @@ impl Default for MasterConfiguration {
             max_consecutive_tx_rx_failures: 5,
             max_consecutive_failure_duration: None,
             pdu_timeout: Duration::from_millis(50),
+            sync_manager_watchdog: None,
             op_recovery: OpRecoveryConfig::default(),
         }
     }

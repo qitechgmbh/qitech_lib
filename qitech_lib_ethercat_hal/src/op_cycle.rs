@@ -28,6 +28,7 @@ pub(crate) struct OpFailureTracker {
     required_stable_cycles: u32,
     max_consecutive_failures: u32,
     max_failure_duration: Option<Duration>,
+    op_mask_stale_threshold: Duration,
 }
 
 impl OpFailureTracker {
@@ -43,7 +44,13 @@ impl OpFailureTracker {
             required_stable_cycles,
             max_consecutive_failures,
             max_failure_duration,
+            op_mask_stale_threshold: OP_MASK_STALE_THRESHOLD,
         }
+    }
+
+    pub(crate) fn with_op_mask_stale_threshold(mut self, threshold: Duration) -> Self {
+        self.op_mask_stale_threshold = threshold.max(OP_MASK_STALE_THRESHOLD);
+        self
     }
 
     /// Records a successful cyclic exchange. Returns `(recovered_after_failures, outage_ms)` when
@@ -87,7 +94,7 @@ impl OpFailureTracker {
             consecutive_failures: self.consecutive_failures,
             failure_duration,
             fatal,
-            mark_op_mask_stale: failure_duration >= OP_MASK_STALE_THRESHOLD,
+            mark_op_mask_stale: failure_duration >= self.op_mask_stale_threshold,
         }
     }
 
@@ -447,6 +454,21 @@ mod tests {
             None
         );
         assert!(tracker.is_stable_for_recovery());
+
+        // Custom stale threshold (coupled to SM watchdog) defers mark_op_mask_stale.
+        let mut wd_tracker = OpFailureTracker::new(3, 100, Some(Duration::from_secs(5)))
+            .with_op_mask_stale_threshold(Duration::from_secs(2));
+        assert!(!wd_tracker.record_failure(t0, &timeout).mark_op_mask_stale);
+        assert!(
+            !wd_tracker
+                .record_failure(t0 + Duration::from_millis(1700), &timeout)
+                .mark_op_mask_stale
+        );
+        assert!(
+            wd_tracker
+                .record_failure(t0 + Duration::from_millis(2000), &timeout)
+                .mark_op_mask_stale
+        );
     }
 
     #[test]

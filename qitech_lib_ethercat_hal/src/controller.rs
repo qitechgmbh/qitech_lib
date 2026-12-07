@@ -10,8 +10,8 @@ use crate::ethercrab_impl::enable_dc_sync01;
 use crate::ethercrab_impl::sdo_read;
 use crate::ethercrab_impl::sdo_write;
 use crate::op_cycle::{
-    OpFailureTracker, SubdeviceOpState, compute_subdevice_op_mask, drain_recovery_events,
-    is_retryable, service_op_recovery,
+    OP_MASK_STALE_THRESHOLD, OpFailureTracker, SubdeviceOpState, compute_subdevice_op_mask,
+    drain_recovery_events, is_retryable, service_op_recovery,
 };
 use crate::op_recovery::{OpRecoveryConfig, OpRecoveryTracker};
 use crate::{
@@ -25,7 +25,8 @@ use crate::{OpCycleError, OpCycleFailure};
 use ethercrab::std::ethercat_now;
 use ethercrab::subdevice_group::CycleInfo;
 use ethercrab::{
-    MainDevice, MainDeviceConfig, RegisterAddress, RetryBehaviour, SubDeviceGroup, Timeouts,
+    Command, MainDevice, MainDeviceConfig, RegisterAddress, RetryBehaviour, SubDeviceGroup,
+    Timeouts,
     subdevice_group::{DcConfiguration, HasDc, NoDc, Op, PreOpPdi},
 };
 use libc::{MCL_CURRENT, MCL_FUTURE, mlockall};
@@ -57,6 +58,14 @@ const DC_STATIC_SYNC_MIN_SAMPLES: u32 = 8;
 const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 const SAFEOP_DC_WARMUP_CYCLES: u32 = 100;
 const OP_RAMP_RECOVERY_START_CYCLE: u32 = 500;
+const ESC_REG_WATCHDOG_DIVIDER: u16 = 0x0400;
+const ESC_REG_SM_WATCHDOG: u16 = 0x0420;
+const ESC_DEFAULT_WATCHDOG_DIVIDER: u16 = 2498;
+
+fn watchdog_ticks_for_duration(target: Duration, divider: u16) -> u16 {
+    let tick_ns = (divider as u128 + 2) * 40;
+    (target.as_nanos() / tick_ns).clamp(1, u16::MAX as u128) as u16
+}
 
 #[derive(Default)]
 struct DcFramePiState {
@@ -469,6 +478,57 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         Some(reason)
     }
 
+    async fn configure_sync_manager_watchdogs(
+        &self,
+        maindevice: &MainDevice<'_>,
+        group: &PreopPdiNoDcGroup,
+        target: Duration,
+    ) {
+        for subdevice in group.iter(maindevice) {
+            let addr = subdevice.configured_address();
+            let name = subdevice.name();
+            let divider = Command::fprd(addr, ESC_REG_WATCHDOG_DIVIDER)
+                .receive::<u16>(maindevice)
+                .await
+                .unwrap_or(ESC_DEFAULT_WATCHDOG_DIVIDER);
+            let prev_ticks = Command::fprd(addr, ESC_REG_SM_WATCHDOG)
+                .receive::<u16>(maindevice)
+                .await
+                .ok();
+            let ticks = watchdog_ticks_for_duration(target, divider);
+            match Command::fpwr(addr, ESC_REG_SM_WATCHDOG)
+                .send_receive::<u16>(maindevice, ticks)
+                .await
+            {
+                Ok(_) => {
+                    let readback_ticks = Command::fprd(addr, ESC_REG_SM_WATCHDOG)
+                        .receive::<u16>(maindevice)
+                        .await
+                        .ok();
+                    tracing::info!(
+                        device_address = format_args!("{addr:#06x}"),
+                        name,
+                        divider,
+                        ?prev_ticks,
+                        written_ticks = ticks,
+                        ?readback_ticks,
+                        target_ms = target.as_millis() as u64,
+                        "configured ESC SyncManager watchdog"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        device_address = format_args!("{addr:#06x}"),
+                        name,
+                        %err,
+                        target_ms = target.as_millis() as u64,
+                        "failed to write ESC SyncManager watchdog register (0x0420)"
+                    );
+                }
+            }
+        }
+    }
+
     fn apply_op_optimizations(&self) -> Result<(), EthercatErr> {
         match &self.current_config.realtime_optimizations {
             Some(opt) => {
@@ -514,6 +574,14 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             maindevice,
             group.into_pre_op_pdi(maindevice),
         ))?;
+
+        if let Some(target_watchdog) = self.current_config.sync_manager_watchdog {
+            rt.block_on(self.configure_sync_manager_watchdogs(
+                maindevice,
+                &group_preop_pdi,
+                target_watchdog,
+            ));
+        }
 
         group_preop_pdi = self.dc_static_sync(
             maindevice,
@@ -689,13 +757,20 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     ) -> Result<(), EthercatErr> {
         let mut is_all_op = false;
         let mut not_all_op_cycles: u32 = 0;
+        let op_mask_stale_threshold = self
+            .current_config
+            .sync_manager_watchdog
+            .map_or(OP_MASK_STALE_THRESHOLD, |wd| {
+                wd.max(OP_MASK_STALE_THRESHOLD)
+            });
         let mut failure_tracker = OpFailureTracker::new(
             self.current_config
                 .op_recovery
                 .stable_cycles_before_recovery,
             self.current_config.max_consecutive_tx_rx_failures,
             self.current_config.max_consecutive_failure_duration,
-        );
+        )
+        .with_op_mask_stale_threshold(op_mask_stale_threshold);
         let mut op_state = SubdeviceOpState::default();
         let mut op_ramp_recovery = OpRecoveryTracker::new(OpRecoveryConfig {
             window: Duration::from_secs(30),
@@ -726,7 +801,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     if let Some((recovered_after_failures, outage_ms)) =
                         failure_tracker.record_success(cycle_start)
                     {
-                        tracing::debug!(
+                        tracing::info!(
                             recovered_after_failures,
                             outage_ms,
                             all_op = response.all_op(),
@@ -1123,11 +1198,13 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DC_STATIC_SYNC_MIN_SAMPLES, DcStaticSyncState, panic_message, should_poll_dc_sync_diff,
+        DC_STATIC_SYNC_MIN_SAMPLES, DcStaticSyncState, ESC_DEFAULT_WATCHDOG_DIVIDER, panic_message,
+        should_poll_dc_sync_diff, watchdog_ticks_for_duration,
     };
     use ethercrab::DcSupport;
     use ethercrab::error::{Error, TimeoutError};
     use std::panic::catch_unwind;
+    use std::time::Duration;
 
     #[test]
     fn panic_message_reads_str_and_string_payloads() {
@@ -1206,5 +1283,21 @@ mod tests {
         assert!(state.record_window(&clean_samples, |idx, err| format!("{idx}: {err}")));
         assert_eq!(state.valid_samples, DC_STATIC_SYNC_MIN_SAMPLES + 1);
         assert_eq!(state.last_error, None);
+    }
+
+    #[test]
+    fn watchdog_ticks_convert_duration_using_esc_divider() {
+        assert_eq!(
+            watchdog_ticks_for_duration(Duration::from_millis(100), ESC_DEFAULT_WATCHDOG_DIVIDER),
+            1000
+        );
+        assert_eq!(
+            watchdog_ticks_for_duration(Duration::from_millis(2000), ESC_DEFAULT_WATCHDOG_DIVIDER),
+            20_000
+        );
+        assert_eq!(
+            watchdog_ticks_for_duration(Duration::from_secs(10), ESC_DEFAULT_WATCHDOG_DIVIDER),
+            u16::MAX
+        );
     }
 }
