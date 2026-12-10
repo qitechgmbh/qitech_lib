@@ -96,6 +96,8 @@ where
     transition_log: TransitionLog,
     /// Reports failed `tx_rx` cycles in OP to the application
     op_error_tx: Sender<OpCycleError>,
+    /// Elapsed failure duration before cached OP masks are cleared to stale
+    op_mask_stale_threshold: Duration,
     /// Set once the TX/RX thread is spawned on the transition out of Init
     tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     input_producer: P,
@@ -139,6 +141,7 @@ where
             diagnostic_channel,
             transition_log,
             op_error_tx,
+            op_mask_stale_threshold: op_cycle::OP_MASK_STALE_THRESHOLD,
             tx_rx_thread: None,
             input_producer: input,
             output_consumer: output,
@@ -509,6 +512,15 @@ where
         self.channel.enable_dc_sync01(device_address, sync1_period)
     }
 
+    pub fn set_sync_manager_watchdog(
+        &self,
+        device_address: u16,
+        duration: Duration,
+    ) -> Result<(), ChannelError> {
+        self.channel
+            .set_sync_manager_watchdog(device_address, duration)
+    }
+
     pub fn configure_oversampling(
         &self,
         device_address: u16,
@@ -732,6 +744,7 @@ pub enum ChannelResponse {
     BulkSdoWriteResponse(Vec<(SdoIndex, ChannelError)>),
     EnableDCSync0Response(Result<(), ChannelError>),
     EnableDCSync01Response(Result<(), ChannelError>),
+    SetSyncManagerWatchdogResponse(Result<(), ChannelError>),
     ConfigureOversamplingResponse(Result<(), ChannelError>),
 }
 
@@ -745,6 +758,7 @@ pub enum ChannelRequests {
     EnableDCSync0(usize),
     Shutdown(),
     EnableDCSync01(usize, Duration),
+    SetSyncManagerWatchdog(u16, Duration),
     ConfigureOversampling(usize, Vec<(u16, u16)>),
     EepromRead {
         device_address: u16,
@@ -830,11 +844,13 @@ pub fn set_current_thread_rt_priority(_priority: i32) {
 pub enum OpCycleFailure {
     /// `tx_rx` returned an error
     TxRx(ethercrab::error::Error),
+    /// `tx_rx` succeeded after one or more internal PDU retries (`elapsed >= pdu_timeout`).
+    RescuedRetry,
     /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
     TxRxThreadExited(String),
 }
 
-/// Sent to the client for every failed `tx_rx` in OP.
+/// Sent to the client for every failed or retry-rescued `tx_rx` in OP.
 #[derive(Debug, Clone)]
 pub struct OpCycleError {
     /// Value of the cycle counter when the failure happened
@@ -846,6 +862,10 @@ pub struct OpCycleError {
     pub failure_duration: Duration,
     /// The controller stops after sending this error
     pub fatal: bool,
+    /// Internal PDU retries rescued within a cycle that still returned `Ok` (`0` for hard failures).
+    pub rescued_retries: u32,
+    /// `true` when `/sys/class/net/<iface>/carrier` reported link-down for this cycle.
+    pub carrier_down: bool,
 }
 
 /// Which ethercrab TX/RX task the TX/RX thread runs.

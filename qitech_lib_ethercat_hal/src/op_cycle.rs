@@ -1,3 +1,5 @@
+use std::io::Read;
+use std::path::Path;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::time::{Duration, Instant};
@@ -10,6 +12,44 @@ use crate::op_recovery::{
 };
 
 pub(crate) const OP_MASK_STALE_THRESHOLD: Duration = Duration::from_millis(100);
+pub(crate) const MAX_RESCUED_RETRIES: u32 = 2;
+
+/// Estimates how many internal PDU retries `tx_rx_dc` needed before succeeding, capped to
+/// `RetryBehaviour::Count(2)`. Returns `0` for normal cycles below `pdu_timeout`.
+pub(crate) fn compute_rescued_retries(elapsed: Duration, pdu_timeout: Duration) -> u32 {
+    let timeout_ns = pdu_timeout.as_nanos();
+    if timeout_ns == 0 {
+        return 0;
+    }
+    let elapsed_ns = elapsed.as_nanos();
+    if elapsed_ns < timeout_ns {
+        return 0;
+    }
+    (elapsed_ns / timeout_ns).min(u128::from(MAX_RESCUED_RETRIES)) as u32
+}
+
+pub(crate) fn parse_carrier_down(bytes: &[u8]) -> Option<bool> {
+    let byte = bytes.iter().copied().find(|b| !b.is_ascii_whitespace())?;
+    match byte {
+        b'0' => Some(true),
+        b'1' => Some(false),
+        _ => None,
+    }
+}
+
+/// Reads `/sys/class/net/<iface>/carrier` into a stack buffer with zero heap allocation.
+/// Returns `true` when the kernel reports carrier `0` or `EINVAL` (interface administratively down).
+pub(crate) fn read_carrier_down(path: &Path) -> bool {
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) => return err.raw_os_error() == Some(libc::EINVAL),
+    };
+    let mut buf = [0u8; 8];
+    match file.read(&mut buf) {
+        Ok(n) => parse_carrier_down(&buf[..n]).unwrap_or(false),
+        Err(err) => err.raw_os_error() == Some(libc::EINVAL),
+    }
+}
 
 /// Outcome of recording a single failed cyclic `tx_rx_dc` exchange in OP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +68,7 @@ pub(crate) struct OpFailureTracker {
     required_stable_cycles: u32,
     max_consecutive_failures: u32,
     max_failure_duration: Option<Duration>,
+    op_mask_stale_threshold: Duration,
 }
 
 impl OpFailureTracker {
@@ -35,6 +76,7 @@ impl OpFailureTracker {
         required_stable_cycles: u32,
         max_consecutive_failures: u32,
         max_failure_duration: Option<Duration>,
+        op_mask_stale_threshold: Duration,
     ) -> Self {
         Self {
             consecutive_failures: 0,
@@ -43,6 +85,7 @@ impl OpFailureTracker {
             required_stable_cycles,
             max_consecutive_failures,
             max_failure_duration,
+            op_mask_stale_threshold: op_mask_stale_threshold.max(OP_MASK_STALE_THRESHOLD),
         }
     }
 
@@ -87,7 +130,7 @@ impl OpFailureTracker {
             consecutive_failures: self.consecutive_failures,
             failure_duration,
             fatal,
-            mark_op_mask_stale: failure_duration >= OP_MASK_STALE_THRESHOLD,
+            mark_op_mask_stale: failure_duration >= self.op_mask_stale_threshold,
         }
     }
 
@@ -360,10 +403,12 @@ pub(crate) async fn service_op_recovery(
 #[cfg(test)]
 mod tests {
     use super::{
-        OP_MASK_STALE_THRESHOLD, OpFailureTracker, compute_subdevice_op_mask, should_abort_op_cycle,
+        OP_MASK_STALE_THRESHOLD, OpFailureTracker, compute_rescued_retries,
+        compute_subdevice_op_mask, parse_carrier_down, read_carrier_down, should_abort_op_cycle,
     };
     use ethercrab::SubDeviceState;
     use ethercrab::error::{Error, TimeoutError};
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -417,7 +462,12 @@ mod tests {
 
     #[test]
     fn op_failure_tracker_marks_mask_stale_and_resets_stability_until_recovered() {
-        let mut tracker = OpFailureTracker::new(3, 100, Some(Duration::from_secs(5)));
+        let mut tracker = OpFailureTracker::new(
+            3,
+            100,
+            Some(Duration::from_secs(5)),
+            OP_MASK_STALE_THRESHOLD,
+        );
         let t0 = Instant::now();
         let timeout = Error::Timeout(TimeoutError::Pdu);
 
@@ -447,6 +497,112 @@ mod tests {
             None
         );
         assert!(tracker.is_stable_for_recovery());
+    }
+
+    #[test]
+    fn op_failure_tracker_honors_raised_watchdog_stale_threshold_and_clamps_floor_to_100ms() {
+        let t0 = Instant::now();
+        let timeout = Error::Timeout(TimeoutError::Pdu);
+
+        let mut raised = OpFailureTracker::new(
+            3,
+            100,
+            Some(Duration::from_secs(5)),
+            Duration::from_millis(400),
+        );
+        assert!(!raised.record_failure(t0, &timeout).mark_op_mask_stale);
+        assert!(
+            !raised
+                .record_failure(t0 + Duration::from_millis(100), &timeout)
+                .mark_op_mask_stale
+        );
+        assert!(
+            !raised
+                .record_failure(t0 + Duration::from_millis(399), &timeout)
+                .mark_op_mask_stale
+        );
+        assert!(
+            raised
+                .record_failure(t0 + Duration::from_millis(400), &timeout)
+                .mark_op_mask_stale
+        );
+
+        let mut floor_clamped = OpFailureTracker::new(
+            3,
+            100,
+            Some(Duration::from_secs(5)),
+            Duration::from_millis(20),
+        );
+        assert!(
+            !floor_clamped
+                .record_failure(t0, &timeout)
+                .mark_op_mask_stale
+        );
+        assert!(
+            !floor_clamped
+                .record_failure(t0 + Duration::from_millis(99), &timeout)
+                .mark_op_mask_stale
+        );
+        assert!(
+            floor_clamped
+                .record_failure(t0 + Duration::from_millis(100), &timeout)
+                .mark_op_mask_stale
+        );
+    }
+
+    #[test]
+    fn compute_rescued_retries_counts_timeout_multiples_and_caps_at_two() {
+        let timeout = Duration::from_millis(25);
+        assert_eq!(
+            compute_rescued_retries(Duration::from_micros(250), timeout),
+            0
+        );
+        assert_eq!(
+            compute_rescued_retries(Duration::from_millis(24), timeout),
+            0
+        );
+        assert_eq!(
+            compute_rescued_retries(Duration::from_millis(25), timeout),
+            1
+        );
+        assert_eq!(
+            compute_rescued_retries(Duration::from_millis(49), timeout),
+            1
+        );
+        assert_eq!(
+            compute_rescued_retries(Duration::from_millis(50), timeout),
+            2
+        );
+        assert_eq!(
+            compute_rescued_retries(Duration::from_millis(200), timeout),
+            2
+        );
+        assert_eq!(
+            compute_rescued_retries(Duration::from_millis(50), Duration::ZERO),
+            0
+        );
+    }
+
+    #[test]
+    fn carrier_parsing_and_file_read_distinguish_link_down_from_up_and_missing() {
+        assert_eq!(parse_carrier_down(b"0\n"), Some(true));
+        assert_eq!(parse_carrier_down(b" 0 \r\n"), Some(true));
+        assert_eq!(parse_carrier_down(b"1\n"), Some(false));
+        assert_eq!(parse_carrier_down(b""), None);
+        assert_eq!(parse_carrier_down(b"x\n"), None);
+
+        let dir = std::env::temp_dir().join(format!("qitech-carrier-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let down_path = dir.join("carrier_down");
+        let up_path = dir.join("carrier_up");
+        std::fs::write(&down_path, b"0\n").unwrap();
+        std::fs::write(&up_path, b"1\n").unwrap();
+
+        assert!(read_carrier_down(&down_path));
+        assert!(!read_carrier_down(&up_path));
+        assert!(!read_carrier_down(Path::new("/nonexistent/carrier/file")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

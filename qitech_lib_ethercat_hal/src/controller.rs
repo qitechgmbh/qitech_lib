@@ -9,9 +9,10 @@ use crate::ethercrab_impl::enable_dc_sync;
 use crate::ethercrab_impl::enable_dc_sync01;
 use crate::ethercrab_impl::sdo_read;
 use crate::ethercrab_impl::sdo_write;
+use crate::ethercrab_impl::set_sync_manager_watchdog;
 use crate::op_cycle::{
-    OpFailureTracker, SubdeviceOpState, compute_subdevice_op_mask, drain_recovery_events,
-    is_retryable, service_op_recovery,
+    OpFailureTracker, SubdeviceOpState, compute_rescued_retries, compute_subdevice_op_mask,
+    drain_recovery_events, is_retryable, read_carrier_down, service_op_recovery,
 };
 use crate::op_recovery::{OpRecoveryConfig, OpRecoveryTracker};
 use crate::{
@@ -34,6 +35,7 @@ use qitech_lib_common::set_irq_affinity;
 use spin_sleep::SpinSleeper;
 use std::any::Any;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::{
@@ -144,6 +146,7 @@ fn handle_channel_requests(
     msg: ChannelRequest,
     maindev: &MainDevice<'_>,
     mut preop_group: &mut SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN, ethercrab::DefaultLock>,
+    op_mask_stale_threshold: &mut Duration,
 ) -> Option<EtherCATThreadResponseChannel> {
     match msg.channel_request {
         ChannelRequests::ChangeState(ether_catstate) => {
@@ -231,6 +234,17 @@ fn handle_channel_requests(
             send_response(
                 msg.response_channel,
                 ChannelResponse::EnableDCSync01Response(res),
+            );
+            None
+        }
+        ChannelRequests::SetSyncManagerWatchdog(device_address, duration) => {
+            let res = set_sync_manager_watchdog(preop_group, maindev, device_address, duration);
+            if res.is_ok() {
+                *op_mask_stale_threshold = (*op_mask_stale_threshold).max(duration);
+            }
+            send_response(
+                msg.response_channel,
+                ChannelResponse::SetSyncManagerWatchdogResponse(res),
             );
             None
         }
@@ -504,7 +518,12 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             Err(_e) => return Ok(PreopResult::Preop(group)),
         };
 
-        let Some(op_request) = handle_channel_requests(msg, maindevice, &mut group) else {
+        let Some(op_request) = handle_channel_requests(
+            msg,
+            maindevice,
+            &mut group,
+            &mut self.op_mask_stale_threshold,
+        ) else {
             return Ok(PreopResult::Preop(group));
         };
         self.pending_state_change = Some(op_request);
@@ -695,7 +714,13 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 .stable_cycles_before_recovery,
             self.current_config.max_consecutive_tx_rx_failures,
             self.current_config.max_consecutive_failure_duration,
+            self.op_mask_stale_threshold,
         );
+        let pdu_timeout = self.current_config.pdu_timeout;
+        let carrier_path = self
+            .interface
+            .as_deref()
+            .map(|iface| PathBuf::from(format!("/sys/class/net/{iface}/carrier")));
         let mut op_state = SubdeviceOpState::default();
         let mut op_ramp_recovery = OpRecoveryTracker::new(OpRecoveryConfig {
             window: Duration::from_secs(30),
@@ -723,6 +748,20 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             let cycle_start = Instant::now();
             let response = match group.tx_rx_dc(maindevice).await {
                 Ok(response) => {
+                    let rescued_retries =
+                        compute_rescued_retries(cycle_start.elapsed(), pdu_timeout);
+                    if rescued_retries > 0 {
+                        let carrier_down = carrier_path.as_deref().is_some_and(read_carrier_down);
+                        let _ = self.op_error_tx.send(OpCycleError {
+                            cycle: self.cycle.load(Relaxed),
+                            failure: OpCycleFailure::RescuedRetry,
+                            consecutive_failures: 0,
+                            failure_duration: Duration::ZERO,
+                            fatal: false,
+                            rescued_retries,
+                            carrier_down,
+                        });
+                    }
                     if let Some((recovered_after_failures, outage_ms)) =
                         failure_tracker.record_success(cycle_start)
                     {
@@ -738,6 +777,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 }
                 Err(error) => {
                     let outcome = failure_tracker.record_failure(Instant::now(), &error);
+                    let carrier_down = carrier_path.as_deref().is_some_and(read_carrier_down);
                     if outcome.mark_op_mask_stale {
                         SubdeviceOpState::mark_stale(
                             &self.all_subdevices_operational,
@@ -756,6 +796,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                             consecutive_failures: outcome.consecutive_failures,
                             failure_duration: outcome.failure_duration,
                             fatal: true,
+                            rescued_retries: 0,
+                            carrier_down,
                         });
                         tracing::error!("TX/RX thread stopped in OP: {reason}");
                         return Err(EthercatErr::TxRxThreadExited(reason));
@@ -767,6 +809,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                         consecutive_failures: outcome.consecutive_failures,
                         failure_duration: outcome.failure_duration,
                         fatal: outcome.fatal,
+                        rescued_retries: 0,
+                        carrier_down,
                     });
                     if outcome.fatal {
                         // Keep the failure in the transition log, like every other one
