@@ -98,6 +98,10 @@ where
     op_error_tx: Sender<OpCycleError>,
     /// Elapsed failure duration before cached OP masks are cleared to stale
     op_mask_stale_threshold: Duration,
+    /// Subdevices with explicit PreOp `set_sync_manager_watchdog` overrides
+    explicit_watchdog_addresses: Vec<u16>,
+    /// Active SyncManager watchdogs tracked for SafeOp `0x001F` fallback and stale threshold
+    configured_watchdogs: Vec<ethercrab_impl::ConfiguredWatchdog>,
     /// Set once the TX/RX thread is spawned on the transition out of Init
     tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     input_producer: P,
@@ -142,6 +146,8 @@ where
             transition_log,
             op_error_tx,
             op_mask_stale_threshold: op_cycle::OP_MASK_STALE_THRESHOLD,
+            explicit_watchdog_addresses: Vec::new(),
+            configured_watchdogs: Vec::new(),
             tx_rx_thread: None,
             input_producer: input,
             output_consumer: output,
@@ -947,6 +953,11 @@ pub struct MasterConfiguration {
     pub pdu_timeout: Duration,
     /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
     pub op_recovery: OpRecoveryConfig,
+    /// Optional default SyncManager watchdog (`0x0420`) applied to subdevices before `SafeOp`.
+    /// Defaults to `None`, leaving each subdevice at its factory watchdog unless configured.
+    /// Subdevices that reject the raised value with AL status `0x001F` automatically revert to
+    /// their previously read factory register value.
+    pub default_sync_manager_watchdog: Option<Duration>,
 }
 
 impl Default for MasterConfiguration {
@@ -962,6 +973,7 @@ impl Default for MasterConfiguration {
             max_consecutive_failure_duration: None,
             pdu_timeout: Duration::from_millis(50),
             op_recovery: OpRecoveryConfig::default(),
+            default_sync_manager_watchdog: None,
         }
     }
 }

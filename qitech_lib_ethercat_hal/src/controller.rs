@@ -2,14 +2,18 @@ use crate::ChannelRequest;
 use crate::EtherCATThreadResponseChannel;
 use crate::EthercatErr;
 use crate::TripleBufProducer;
+use crate::ethercrab_impl::ConfiguredWatchdog;
+use crate::ethercrab_impl::apply_default_sync_manager_watchdogs;
+use crate::ethercrab_impl::compute_effective_stale_threshold;
 use crate::ethercrab_impl::configure_oversampling;
 use crate::ethercrab_impl::eeprom_read;
 use crate::ethercrab_impl::eeprom_write;
 use crate::ethercrab_impl::enable_dc_sync;
 use crate::ethercrab_impl::enable_dc_sync01;
+use crate::ethercrab_impl::probe_safeop_with_watchdog_fallback;
 use crate::ethercrab_impl::sdo_read;
 use crate::ethercrab_impl::sdo_write;
-use crate::ethercrab_impl::set_sync_manager_watchdog;
+use crate::ethercrab_impl::set_sync_manager_watchdog_tracked;
 use crate::op_cycle::{
     OpFailureTracker, SubdeviceOpState, compute_rescued_retries, compute_subdevice_op_mask,
     drain_recovery_events, is_retryable, read_carrier_down, service_op_recovery,
@@ -146,7 +150,8 @@ fn handle_channel_requests(
     msg: ChannelRequest,
     maindev: &MainDevice<'_>,
     mut preop_group: &mut SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN, ethercrab::DefaultLock>,
-    op_mask_stale_threshold: &mut Duration,
+    explicit_watchdog_addresses: &mut Vec<u16>,
+    configured_watchdogs: &mut Vec<ConfiguredWatchdog>,
 ) -> Option<EtherCATThreadResponseChannel> {
     match msg.channel_request {
         ChannelRequests::ChangeState(ether_catstate) => {
@@ -238,10 +243,23 @@ fn handle_channel_requests(
             None
         }
         ChannelRequests::SetSyncManagerWatchdog(device_address, duration) => {
-            let res = set_sync_manager_watchdog(preop_group, maindev, device_address, duration);
-            if res.is_ok() {
-                *op_mask_stale_threshold = (*op_mask_stale_threshold).max(duration);
-            }
+            let res =
+                set_sync_manager_watchdog_tracked(preop_group, maindev, device_address, duration)
+                    .map(|tracked| {
+                        if !explicit_watchdog_addresses.contains(&device_address) {
+                            explicit_watchdog_addresses.push(device_address);
+                        }
+                        if let Some(existing) = configured_watchdogs
+                            .iter_mut()
+                            .find(|w| w.device_address == device_address)
+                        {
+                            existing.effective_duration = tracked.effective_duration;
+                            existing.changed = tracked.changed;
+                            existing.reverted = false;
+                        } else {
+                            configured_watchdogs.push(tracked);
+                        }
+                    });
             send_response(
                 msg.response_channel,
                 ChannelResponse::SetSyncManagerWatchdogResponse(res),
@@ -522,11 +540,30 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             msg,
             maindevice,
             &mut group,
-            &mut self.op_mask_stale_threshold,
+            &mut self.explicit_watchdog_addresses,
+            &mut self.configured_watchdogs,
         ) else {
             return Ok(PreopResult::Preop(group));
         };
         self.pending_state_change = Some(op_request);
+
+        if let Some(default_watchdog) = self.current_config.default_sync_manager_watchdog {
+            match apply_default_sync_manager_watchdogs(
+                &group,
+                maindevice,
+                default_watchdog,
+                &self.explicit_watchdog_addresses,
+            ) {
+                Ok(defaults) => self.configured_watchdogs.extend(defaults),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        duration_ms = default_watchdog.as_millis() as u64,
+                        "failed to apply default SyncManager watchdogs in PreOp; continuing with existing terminal settings"
+                    );
+                }
+            }
+        }
 
         let mut group_preop_pdi: PreopPdiNoDcGroup = rt.block_on(self.transition(
             EtherCATTransition::PreOpToPreOpPdi,
@@ -573,6 +610,18 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             group.tx_rx_dc(maindevice),
         ))?;
         spinner.sleep_until(Instant::now() + res.extra.next_cycle_wait);
+
+        if !self.configured_watchdogs.is_empty() {
+            rt.block_on(probe_safeop_with_watchdog_fallback(
+                maindevice,
+                &mut self.configured_watchdogs,
+            ));
+            self.op_mask_stale_threshold = compute_effective_stale_threshold(
+                &self.configured_watchdogs,
+                self.op_mask_stale_threshold,
+            );
+        }
+
         let group = rt.block_on(self.transition(
             EtherCATTransition::PreOpPdiToSafeOp,
             maindevice,
@@ -1123,6 +1172,9 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                         }
                         self.subdevice_count.store(i as u64, Relaxed);
                         drop(subdevice_guard);
+                        self.explicit_watchdog_addresses.clear();
+                        self.configured_watchdogs.clear();
+                        self.op_mask_stale_threshold = crate::op_cycle::OP_MASK_STALE_THRESHOLD;
                         self.state.store(EtherCATState::PreOp.into(), Relaxed);
                         send_response(msg.response_channel, ChannelResponse::ChangeState(Ok(())));
                     }
