@@ -10,6 +10,7 @@ pub(crate) mod ethercrab_impl;
 pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
+pub mod mock;
 pub mod pdo;
 pub mod sdo;
 pub mod shared_config;
@@ -17,6 +18,7 @@ pub mod shared_config;
 use al_diagnostics::{TransitionLog, TransitionReport};
 pub use error::{ChannelError, DeviceError, Error, EthercatErr, InterfaceError, PdoError};
 use ethercrab::PduStorage;
+pub use ethercrab_impl::EtherCrabMaster;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::Relaxed;
@@ -37,7 +39,7 @@ pub use qitech_lib_ethercat_hal_derive::{EthercatDevice, PdoObject, RxPdo, TxPdo
 #[derive(Debug, Clone)]
 pub enum OpCycleFailure {
     /// `tx_rx` returned an error
-    TxRx(ethercrab::error::Error),
+    TxRx(EthercatErr),
     /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
     TxRxThreadExited(String),
 }
@@ -83,7 +85,10 @@ where
     cycle: Arc<AtomicU64>,
     cycle_time_us: Arc<AtomicU64>,
     subdevice_count: Arc<AtomicU64>, // maybe a Mailbox<Status> or smth like that makes more sense?
-    next_cycle: Instant,
+    /// Failed `tx_rx` cycles in a row in OP
+    consecutive_tx_rx_failures: u32,
+    /// Start of the previous OP cycle, to measure the cycle time
+    last_op_cycle_start: Option<Instant>,
     interface: Option<String>,
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     state: Arc<AtomicU8>,
@@ -100,8 +105,6 @@ where
     transition_log: TransitionLog,
     /// Reports failed `tx_rx` cycles in OP to the application
     op_error_tx: Sender<OpCycleError>,
-    /// Set once the TX/RX thread is spawned on the transition out of Init
-    tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     input_producer: P,
     output_consumer: C,
 }
@@ -134,7 +137,8 @@ where
             cycle_time_us,
             interface,
             subdevice_count,
-            next_cycle: std::time::Instant::now(),
+            consecutive_tx_rx_failures: 0,
+            last_op_cycle_start: None,
             subdevices,
             state,
             pending_state_change: None,
@@ -142,7 +146,6 @@ where
             diagnostic_channel,
             transition_log,
             op_error_tx,
-            tx_rx_thread: None,
             input_producer: input,
             output_consumer: output,
             current_config: config,
@@ -151,6 +154,95 @@ where
             inputs_ready,
         }
     }
+}
+
+/// The EtherCAT master the [`StateMachine`](crate::StateMachine) drives. Implement it to run the
+/// state machine on your own master; `qitech_lib_ethercat_hal` has one on ethercrab, and
+/// [`MockMaster`](crate::mock::MockMaster) needs no hardware.
+///
+/// The state machine calls the transitions in this order: `init` (Init → PreOp), then on a
+/// request to go to OP `into_pre_op_pdi`, `configure_dc_sync`, `into_safe_op` and
+/// `request_into_op`, and from PreOp+PDI on `tx_rx` once per cycle. Subdevice requests (SDO,
+/// EEPROM, DC sync, oversampling) only come in PreOp, the diagnostics (`register_read`,
+/// `al_status_snapshot`) in every state.
+pub trait EthercatMaster: Send {
+    /// Init → PreOp: find the subdevices, which `get_subdevices` lists afterwards.
+    fn init(&mut self, interface: &str) -> Result<(), EthercatErr>;
+
+    /// PreOp → PreOp with process data, cycling at `cycle_time` from here on.
+    fn into_pre_op_pdi(&mut self, cycle_time: Duration) -> Result<(), EthercatErr>;
+
+    /// Static DC sync, then SYNC0 as configured.
+    fn configure_dc_sync(&mut self, config: &DcConfiguration) -> Result<(), EthercatErr>;
+
+    /// → SafeOp. Afterwards `get_subdevices` has the process image ranges.
+    fn into_safe_op(&mut self) -> Result<(), EthercatErr>;
+
+    fn request_into_op(&mut self) -> Result<(), EthercatErr>;
+
+    /// One cycle: sends the outputs given to `write_outputs`, receives the inputs.
+    fn tx_rx(&mut self) -> Result<TxRxResult, EthercatErr>;
+
+    fn get_subdevices(&self) -> Vec<MetaSubdevice>;
+
+    /// Copies the inputs of all subdevices back to back into `buffer`, as received by `tx_rx`.
+    fn read_inputs(&self, buffer: &mut [u8]);
+
+    /// Takes the outputs of all subdevices back to back, to be sent with the next `tx_rx`.
+    fn write_outputs(&mut self, outputs: &[u8]);
+    /// Technically an "expedited" write
+    fn sdo_write<T: sdo::EthercatSdoBytes>(
+        &mut self,
+        device_address: u16,
+        index: u16,
+        sub_index: u8,
+        value: T,
+    ) -> Result<(), ChannelError>;
+    /// Technically an "expedited" read
+    fn sdo_read<T: sdo::EthercatSdoBytes>(
+        &mut self,
+        device_address: u16,
+        index: u16,
+        sub_index: u8,
+    ) -> Result<T, ChannelError>;
+
+    fn eeprom_read_u16(
+        &mut self,
+        device_address: u16,
+        word_address: u16,
+    ) -> Result<u16, ChannelError>;
+
+    fn eeprom_write_u16(
+        &mut self,
+        device_address: u16,
+        word_address: u16,
+        word: u16,
+    ) -> Result<(), ChannelError>;
+
+    fn enable_dc_sync0(&mut self, device_address: u16) -> Result<(), ChannelError>;
+    fn enable_dc_sync01(
+        &mut self,
+        device_address: u16,
+        sync1_period: Duration,
+    ) -> Result<(), ChannelError>;
+    fn configure_oversampling(
+        &mut self,
+        device_address: u16,
+        oversampling_settings: &[(u16, u16)],
+    ) -> Result<(), ChannelError>;
+
+    fn register_read(&mut self, device_address: u16, register: u16) -> Result<u16, ChannelError>;
+    /// The AL state of every subdevice, also while a transition is failing.
+    fn al_status_snapshot(&mut self) -> Vec<al_diagnostics::SubDeviceAlStatus>;
+}
+
+/// What one [`EthercatMaster::tx_rx`] cycle reports.
+#[derive(Clone, Copy, Debug)]
+pub struct TxRxResult {
+    pub dc_system_time: u64,
+    /// How long to wait before the next cycle to stay in step with the DC reference clock.
+    pub next_cycle_wait: Duration,
+    pub all_op: bool,
 }
 
 pub trait Consumer {
@@ -902,6 +994,27 @@ pub fn init_ethercat(
     interface_name: &str,
     config: Option<MasterConfiguration>,
 ) -> EtherCATControl<TripleBufConsumer, Arc<Mailbox>> {
+    let rt_config = config
+        .as_ref()
+        .and_then(|config| config.realtime_optimizations.clone());
+    let tx_rx_config = config
+        .as_ref()
+        .map(|config| config.tx_rx_config.clone())
+        .unwrap_or(MasterConfiguration::default().tx_rx_config);
+    init_ethercat_with(
+        EtherCrabMaster::new(rt_config, tx_rx_config),
+        interface_name,
+        config,
+    )
+}
+
+/// Like [`init_ethercat`], but the state machine drives `master`, e.g. a
+/// [`MockMaster`](crate::mock::MockMaster).
+pub fn init_ethercat_with<M: EthercatMaster + Send + 'static>(
+    mut master: M,
+    interface_name: &str,
+    config: Option<MasterConfiguration>,
+) -> EtherCATControl<TripleBufConsumer, Arc<Mailbox>> {
     use std::sync::atomic::AtomicU8;
     let (tx, rx) = mpsc::channel();
     let (diagnostic_tx, diagnostic_rx) = mpsc::channel();
@@ -989,7 +1102,7 @@ pub fn init_ethercat(
     let channel: EtherCATThreadChannel = EtherCATThreadChannel(tx, diagnostic_tx);
     let join_handle = std::thread::Builder::new()
         .name("EthercatStateMachine".into())
-        .spawn(move || controller.ethercat_state_machine())
+        .spawn(move || controller.ethercat_state_machine(&mut master))
         .expect("Failed to spawn thread");
     EtherCATControl {
         channel,
