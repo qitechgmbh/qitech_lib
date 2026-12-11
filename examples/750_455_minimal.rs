@@ -1,6 +1,6 @@
 use bitvec::{order::Lsb0, view::BitView};
 use qitech_lib_ethercat_hal::{
-    EtherCATState, convert_module_to_meta_ethercat_device, init_ethercat,
+    DeviceError, EtherCATState, convert_module_to_meta_ethercat_device, init_ethercat,
     io::analog_input::AnalogCurrentInputDevice,
 };
 use qitech_lib_ethercat_hal_devices::{
@@ -46,7 +46,7 @@ fn main() {
         convert_module_to_meta_ethercat_device(
             module,
             coupler_subdev.start_tx,
-            coupler_subdev.end_rx,
+            coupler_subdev.start_rx,
         )
     });
 
@@ -68,8 +68,9 @@ fn main() {
         eth_control.finish_read();
 
         let get_current = |port| match wago750_455.get_current(port) {
-            Ok(current) => format!("AI-{}:   {:.2} mA", port + 1, current.get::<milliampere>()),
-            Err(_) => format!("AI-{}: Wiring Err", port + 1),
+            Ok(current) => format!("AI-{}:    {:.2} mA", port + 1, current.get::<milliampere>()),
+            Err(DeviceError::ChannelFault { .. }) => format!("AI-{}:  Wiring Err", port + 1),
+            Err(_) => format!("AI-{}: Unknown Err", port + 1),
         };
 
         println!(
