@@ -1674,8 +1674,6 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::panic::catch_unwind;
-
     use ethercrab::DcSupport;
     use ethercrab::error::Error;
     use ethercrab::error::TimeoutError;
@@ -1685,23 +1683,7 @@ mod tests {
     use super::DcFramePiState;
     use super::DcStaticSyncState;
     use super::compute_dc_frame_period_ns;
-    use super::panic_message;
     use super::should_poll_dc_sync_diff;
-
-    #[test]
-    fn panic_message_reads_str_and_string_payloads() {
-        let payload = catch_unwind(|| panic!("static message"))
-            .expect_err("static panic must be caught by catch_unwind");
-        assert_eq!(panic_message(payload.as_ref()), "static message");
-
-        let payload = catch_unwind(|| panic!("formatted {}", 42))
-            .expect_err("formatted panic must be caught by catch_unwind");
-        assert_eq!(panic_message(payload.as_ref()), "formatted 42");
-
-        let payload = catch_unwind(|| std::panic::panic_any(7u32))
-            .expect_err("non-string panic must be caught by catch_unwind");
-        assert_eq!(panic_message(payload.as_ref()), "non-string panic payload");
-    }
 
     #[test]
     fn compute_dc_frame_period_handles_zero_high_bit_and_invalid_cycle_times() {

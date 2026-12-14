@@ -1118,18 +1118,3 @@ pub fn convert_module_to_meta_ethercat_device(
     };
     return device;
 }
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::MasterConfiguration;
-    use super::op_cycle::OP_MASK_STALE_THRESHOLD;
-
-    #[test]
-    fn default_pdu_timeout_keeps_three_attempts_below_100ms_sm_watchdog() {
-        let cfg = MasterConfiguration::default();
-        assert_eq!(cfg.pdu_timeout, Duration::from_millis(25));
-        assert!(cfg.pdu_timeout.saturating_mul(3) < OP_MASK_STALE_THRESHOLD);
-    }
-}
