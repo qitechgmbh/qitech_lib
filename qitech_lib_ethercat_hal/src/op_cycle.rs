@@ -882,6 +882,58 @@ mod tests {
                 reason: LockoutReason::UnrecoverableAlStatusCode,
             })
         );
+
+        // Exhausting AlStatusCode reads triggers permanent StatusCodeReadRetriesExhausted abort.
+        let mut code_fail_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
+            enabled: true,
+            max_inspect_retries: 3,
+            ..OpRecoveryConfig::default()
+        });
+        code_fail_tracker.observe_states(&[SubDeviceState::SafeOp], &[id], t0);
+        for attempt in 0..3u64 {
+            let t = t0 + Duration::from_millis(attempt * 50);
+            let _ = code_fail_tracker.on_inspect_status_result(0, Ok(0x0014), t);
+            let _ =
+                code_fail_tracker.on_inspect_code_result(0, Err(AlReadError::WorkingCounter), t);
+        }
+        assert_eq!(
+            drain_recovery_events(&mut code_fail_tracker, &addrs, false),
+            Some(PermanentSubdeviceLockout {
+                index: 0,
+                device_address: Some(0x1001),
+                state: Some(SubDeviceState::SafeOp),
+                error_flag: true,
+                status_code: None,
+                reason: LockoutReason::StatusCodeReadRetriesExhausted,
+            })
+        );
+
+        // Persistent SafeOp+ERR with WriteAck(Succeeded) enters temporary BudgetLockedOut (no abort).
+        let mut ack_loop_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
+            enabled: true,
+            max_attempts: 2,
+            ..OpRecoveryConfig::default()
+        });
+        ack_loop_tracker.observe_states(&[SubDeviceState::SafeOp], &[id], t0);
+        for attempt in 0..2u64 {
+            let t = t0 + Duration::from_millis(attempt * 50);
+            let _ = ack_loop_tracker.on_inspect_status_result(0, Ok(0x0014), t);
+            let _ = ack_loop_tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t);
+            ack_loop_tracker.on_write_result(
+                0,
+                RecoveryWriteKind::Ack,
+                RecoveryWriteOutcome::Succeeded,
+                t,
+            );
+        }
+        let t_limit = t0 + Duration::from_millis(100);
+        let _ = ack_loop_tracker.on_inspect_status_result(0, Ok(0x0014), t_limit);
+        let _ = ack_loop_tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t_limit);
+        assert!(ack_loop_tracker.is_locked_out(0));
+        assert_eq!(
+            drain_recovery_events(&mut ack_loop_tracker, &addrs, false),
+            None
+        );
     }
 
     #[test]
