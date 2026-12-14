@@ -42,17 +42,14 @@ mod tests {
         let mut reset = El70xxErrorReset::default();
         assert!(!reset.next_reset_bit(false));
 
-        // Persistent error pulses on cycle 0 and again at PERIOD_CYCLES (~20 Hz).
         for cycle in 0..=El70xxErrorReset::PERIOD_CYCLES {
             let expected = cycle == 0 || cycle == El70xxErrorReset::PERIOD_CYCLES;
             assert_eq!(reset.next_reset_bit(true), expected, "cycle {cycle}");
         }
 
-        // Clearing error resets the phase so the next error pulses immediately.
         assert!(!reset.next_reset_bit(false));
         assert!(reset.next_reset_bit(true));
 
-        // Manual reset stays asserted without error and clears when released.
         assert!(!reset.next_reset_bit(false));
         reset.set_manual(true);
         assert!(reset.manual());

@@ -378,14 +378,22 @@ impl IdentifiedDevice for EL7031 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use bitvec::prelude::*;
+    use super::EL70x1OperationMode;
+    use super::EL7031;
+    use super::EthercatDeviceProcessing;
+    use super::NewEthercatDevice;
+    use super::StepperVelocityEL70x1Device;
+    use super::StepperVelocityEL70x1Output;
+    use bitvec::order::Lsb0;
+    use bitvec::view::BitView;
     use qitech_lib_ethercat_hal::device::EthercatDevice;
 
     fn ctrl_bits(dev: &mut EL7031) -> u8 {
         let mut buf = [0u8; 8];
-        dev.output_pre_process().unwrap();
-        dev.output(buf.view_bits_mut::<Lsb0>()).unwrap();
+        dev.output_pre_process()
+            .expect("EL7031 default PDO assignment supports output_pre_process");
+        dev.output(buf.view_bits_mut::<Lsb0>())
+            .expect("8-byte buffer fits EL7031 RxPDO");
         buf[4] & 0x03
     }
 
@@ -403,13 +411,28 @@ mod tests {
                 set_counter: None,
             },
         )
-        .unwrap();
+        .expect("port 0 is valid on EL7031");
 
-        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        dev.txpdo
+            .stm_status
+            .as_mut()
+            .expect("default EL7031 config populates stm_status")
+            .error = false;
         assert_eq!(ctrl_bits(&mut dev), 0x01);
-        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+        dev.txpdo
+            .stm_status
+            .as_mut()
+            .expect("default EL7031 config populates stm_status")
+            .error = true;
         assert_eq!(ctrl_bits(&mut dev), 0x03);
         assert_eq!(ctrl_bits(&mut dev), 0x01);
-        assert_eq!(dev.rxpdo.stm_velocity.as_ref().unwrap().velocity, 1234);
+        assert_eq!(
+            dev.rxpdo
+                .stm_velocity
+                .as_ref()
+                .expect("default EL7031 config populates stm_velocity")
+                .velocity,
+            1234
+        );
     }
 }
