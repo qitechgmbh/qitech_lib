@@ -22,8 +22,12 @@ use ethercrab::PduStorage;
 pub use op_recovery::OpRecoveryConfig;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
@@ -102,6 +106,8 @@ where
     explicit_watchdog_addresses: Vec<u16>,
     /// Active SyncManager watchdogs tracked for SafeOp `0x001F` fallback and stale threshold
     configured_watchdogs: Vec<ethercrab_impl::ConfiguredWatchdog>,
+    /// Whether all subdevices on the bus were inspected for SyncManager watchdogs
+    watchdog_bus_coverage: ethercrab_impl::WatchdogBusCoverage,
     /// Set once the TX/RX thread is spawned on the transition out of Init
     tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     input_producer: P,
@@ -148,6 +154,7 @@ where
             op_mask_stale_threshold: op_cycle::OP_MASK_STALE_THRESHOLD,
             explicit_watchdog_addresses: Vec::new(),
             configured_watchdogs: Vec::new(),
+            watchdog_bus_coverage: ethercrab_impl::WatchdogBusCoverage::Partial,
             tx_rx_thread: None,
             input_producer: input,
             output_consumer: output,
@@ -328,7 +335,7 @@ where
     }
 
     pub fn get_current_cycle(&self) -> u64 {
-        self.cycle.load(Relaxed)
+        self.cycle.load(Ordering::Acquire)
     }
 
     pub fn get_cycle_time_us(&self) -> u64 {
@@ -971,7 +978,7 @@ impl Default for MasterConfiguration {
             op_ramp_grace_cycles: 10000,
             max_consecutive_tx_rx_failures: 5,
             max_consecutive_failure_duration: None,
-            pdu_timeout: Duration::from_millis(50),
+            pdu_timeout: Duration::from_millis(25),
             op_recovery: OpRecoveryConfig::default(),
             default_sync_manager_watchdog: None,
         }
@@ -1110,4 +1117,19 @@ pub fn convert_module_to_meta_ethercat_device(
         initialized: true,
     };
     return device;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::MasterConfiguration;
+    use super::op_cycle::OP_MASK_STALE_THRESHOLD;
+
+    #[test]
+    fn default_pdu_timeout_keeps_three_attempts_below_100ms_sm_watchdog() {
+        let cfg = MasterConfiguration::default();
+        assert_eq!(cfg.pdu_timeout, Duration::from_millis(25));
+        assert!(cfg.pdu_timeout.saturating_mul(3) < OP_MASK_STALE_THRESHOLD);
+    }
 }

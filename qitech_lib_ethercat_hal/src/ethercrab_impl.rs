@@ -1,9 +1,29 @@
-use crate::{
-    ChannelError, MAX_SUBDEVICES, PDI_LEN, get_async_runtime,
-    sdo::{SdoReadRequest, SdoRequest, SdoType},
-};
-use ethercrab::{DcSync, EtherCrabWireRead, EtherCrabWireSized, MainDevice, SubDeviceGroup};
 use std::time::Duration;
+use std::time::Instant;
+
+use ethercrab::AlStatusCode;
+use ethercrab::Command;
+use ethercrab::DcSync;
+use ethercrab::EtherCrabWireRead;
+use ethercrab::EtherCrabWireSized;
+use ethercrab::MainDevice;
+use ethercrab::RegisterAddress;
+use ethercrab::SubDevice;
+use ethercrab::SubDeviceGroup;
+use ethercrab::SubDeviceRef;
+use ethercrab::SubDeviceState;
+use ethercrab::error::Error;
+use tokio::runtime::Runtime;
+
+use crate::ChannelError;
+use crate::MAX_SUBDEVICES;
+use crate::PDI_LEN;
+use crate::al_diagnostics::decode_al_status;
+use crate::get_async_runtime;
+use crate::op_cycle::OP_MASK_STALE_THRESHOLD;
+use crate::sdo::SdoReadRequest;
+use crate::sdo::SdoRequest;
+use crate::sdo::SdoType;
 
 /*
  Value type needs to have EtherCrabWireWriteSized at the least to be able to write with ethecrab
@@ -69,7 +89,7 @@ where
     for device in group.iter(maindevice) {
         if device.configured_address() == request.device_address {
             let runtime = get_async_runtime();
-            let res: Result<T, ethercrab::error::Error> =
+            let res: Result<T, Error> =
                 runtime.block_on(device.sdo_read::<T>(request.index, request.sub_index as u8));
             return Ok(res?);
         }
@@ -176,38 +196,657 @@ const SAFEOP_WATCHDOG_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const SAFEOP_WATCHDOG_ACK_TIMEOUT: Duration = Duration::from_millis(500);
 const SAFEOP_WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
+/// Whether all subdevices on the bus were audited for SyncManager watchdog settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchdogBusCoverage {
+    /// Every subdevice was explicitly configured, had the default watchdog evaluated/applied,
+    /// or was confirmed to have no active `0x0420` register.
+    Complete,
+    /// At least one subdevice was not audited and may still run its 100 ms factory watchdog.
+    Partial,
+}
+
+/// Outcome of reading or writing an optional ESC watchdog register (`0x0420`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WatchdogRegisterRead<T> {
+    Value(T),
+    Unsupported,
+}
+
+/// Tracked SyncManager watchdog state for one subdevice, used for `0x001F` fallback and
+/// computing `op_mask_stale_threshold`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConfiguredWatchdog {
-    pub(crate) device_address: u16,
-    pub(crate) name: String,
-    pub(crate) divider: u16,
-    pub(crate) original_ticks: u16,
-    pub(crate) effective_duration: Duration,
-    /// True if `0x0420` was raised above `original_ticks` and may be reverted on `0x001F`.
-    pub(crate) changed: bool,
-    pub(crate) reverted: bool,
+    device_address: u16,
+    name: String,
+    divider: u16,
+    original_ticks: Option<u16>,
+    applied_ticks: u16,
+    effective_duration: Duration,
+    changed: bool,
+    reverted: bool,
+}
+
+impl ConfiguredWatchdog {
+    fn new(
+        device_address: u16,
+        name: String,
+        divider: u16,
+        original_ticks: Option<u16>,
+        applied_ticks: u16,
+    ) -> Self {
+        let effective_duration = watchdog_ticks_to_duration(applied_ticks, divider);
+        let changed = original_ticks.is_some_and(|orig| orig > 0 && applied_ticks != orig);
+        Self {
+            device_address,
+            name,
+            divider,
+            original_ticks,
+            applied_ticks,
+            effective_duration,
+            changed,
+            reverted: false,
+        }
+    }
+
+    fn unchanged(device_address: u16, name: String, divider: u16, original_ticks: u16) -> Self {
+        Self::new(
+            device_address,
+            name,
+            divider,
+            Some(original_ticks),
+            original_ticks,
+        )
+    }
+
+    /// Inserts or updates an explicit PreOp watchdog override while preserving the originally read
+    /// factory `0x0420` value across repeated configurations of the same address.
+    pub(crate) fn record_explicit_override(
+        configured: &mut Vec<Self>,
+        explicit_addresses: &mut Vec<u16>,
+        entry: Self,
+    ) {
+        if !explicit_addresses.contains(&entry.device_address) {
+            explicit_addresses.push(entry.device_address);
+        }
+        if let Some(existing) = configured
+            .iter_mut()
+            .find(|item| item.device_address == entry.device_address)
+        {
+            existing.reconfigure_from(&entry);
+            return;
+        }
+        configured.push(entry);
+    }
+
+    fn reconfigure_from(&mut self, updated: &Self) {
+        self.divider = updated.divider;
+        self.applied_ticks = updated.applied_ticks;
+        self.effective_duration = updated.effective_duration;
+        self.changed = self
+            .original_ticks
+            .is_some_and(|orig| orig > 0 && updated.applied_ticks != orig);
+        self.reverted = false;
+    }
+
+    fn mark_reverted(&mut self) -> Option<WatchdogRevertSummary> {
+        let restored_ticks = self.original_ticks?;
+        let requested_ms = self.effective_duration.as_millis() as u64;
+        let restored_duration = watchdog_ticks_to_duration(restored_ticks, self.divider);
+        self.applied_ticks = restored_ticks;
+        self.effective_duration = restored_duration;
+        self.reverted = true;
+        Some(WatchdogRevertSummary {
+            requested_ms,
+            restored_ticks,
+            restored_ms: restored_duration.as_millis() as u64,
+        })
+    }
+
+    pub(crate) fn device_address(&self) -> u16 {
+        self.device_address
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.name.as_str()
+    }
+
+    pub(crate) fn original_ticks(&self) -> Option<u16> {
+        self.original_ticks
+    }
+
+    pub(crate) fn active_effective_duration(&self) -> Option<Duration> {
+        (!self.effective_duration.is_zero()).then_some(self.effective_duration)
+    }
+
+    pub(crate) fn needs_probe(&self) -> bool {
+        self.changed
+    }
+
+    pub(crate) fn is_reverted(&self) -> bool {
+        self.reverted
+    }
+}
+
+pub(crate) fn set_sync_manager_watchdog_tracked(
+    group: &SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN>,
+    maindevice: &MainDevice,
+    device_address: u16,
+    duration: Duration,
+) -> Result<ConfiguredWatchdog, ChannelError> {
+    let rt = get_async_runtime();
+    let Some(subdevice) = group
+        .iter(maindevice)
+        .find(|dev| dev.configured_address() == device_address)
+    else {
+        return Err(ChannelError::UnknownSubdevice(device_address));
+    };
+    rt.block_on(configure_explicit_subdevice_watchdog(subdevice, duration))
+}
+
+/// Applies `target_duration` to every subdevice without an explicit override whose factory
+/// SyncManager watchdog (`0x0420`) is active (`> 0`) and shorter than `target_duration`.
+/// Subdevices without an accessible `0x0420` register (`WorkingCounter`) are skipped cleanly.
+pub(crate) fn apply_default_sync_manager_watchdogs(
+    group: &SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN>,
+    maindevice: &MainDevice,
+    target_duration: Duration,
+    explicit_addresses: &[u16],
+) -> Result<Vec<ConfiguredWatchdog>, ChannelError> {
+    let rt = get_async_runtime();
+    rt.block_on(async {
+        let mut tracked = Vec::new();
+        for subdevice in group.iter(maindevice) {
+            if explicit_addresses.contains(&subdevice.configured_address()) {
+                continue;
+            }
+            if let Some(entry) =
+                apply_default_watchdog_to_subdevice(subdevice, target_duration).await?
+            {
+                tracked.push(entry);
+            }
+        }
+        Ok(tracked)
+    })
+}
+
+/// Probes `PreOp+PDI -> SafeOp` on subdevices whose SyncManager watchdog was modified before
+/// calling `group.into_safe_op()`. Any subdevice rejecting the raised value with AL status
+/// `0x001F` (`InvalidWatchdogConfiguration`) is acknowledged, restored to its previously read
+/// factory `0x0420` register value, and re-requested into `SafeOp` without stalling the 20 s
+/// group transition timeout.
+pub(crate) fn probe_safeop_with_watchdog_fallback(
+    maindevice: &MainDevice<'_>,
+    configured: &mut [ConfiguredWatchdog],
+) {
+    if !configured.iter().any(ConfiguredWatchdog::needs_probe) {
+        return;
+    }
+
+    let rt = get_async_runtime();
+    let mut probe = WatchdogProbeState::new(configured);
+    let started = Instant::now();
+
+    while started.elapsed() < SAFEOP_WATCHDOG_PROBE_TIMEOUT && probe.has_pending() {
+        step_watchdog_probe_round(rt, maindevice, &mut probe, configured);
+        if probe.has_pending() {
+            std::thread::sleep(SAFEOP_WATCHDOG_POLL_INTERVAL);
+        }
+    }
+
+    probe.log_unsettled(configured);
+}
+
+/// Computes `op_mask_stale_threshold` as the minimum effective watchdog across all active
+/// subdevices (floored at [`OP_MASK_STALE_THRESHOLD`]). Keeps the 100 ms cap whenever bus
+/// coverage is [`WatchdogBusCoverage::Partial`] so uncovered terminals are not masked.
+pub(crate) fn compute_effective_stale_threshold(
+    configured: &[ConfiguredWatchdog],
+    coverage: WatchdogBusCoverage,
+    fallback_threshold: Duration,
+) -> Duration {
+    if coverage == WatchdogBusCoverage::Partial {
+        return OP_MASK_STALE_THRESHOLD;
+    }
+    let min_active = configured
+        .iter()
+        .filter_map(ConfiguredWatchdog::active_effective_duration)
+        .min();
+    min_active
+        .unwrap_or(fallback_threshold)
+        .max(OP_MASK_STALE_THRESHOLD)
+}
+
+async fn configure_explicit_subdevice_watchdog(
+    subdevice: SubDeviceRef<'_, &SubDevice>,
+    duration: Duration,
+) -> Result<ConfiguredWatchdog, ChannelError> {
+    let device_address = subdevice.configured_address();
+    let divider = classify_watchdog_divider_read(
+        subdevice
+            .register_read::<u16>(RegisterAddress::WatchdogDivider)
+            .await,
+    )?;
+    let original_ticks = match classify_watchdog_register_result(
+        subdevice
+            .register_read::<u16>(RegisterAddress::SyncManagerWatchdog)
+            .await,
+    )? {
+        WatchdogRegisterRead::Value(ticks) => Some(ticks),
+        WatchdogRegisterRead::Unsupported => None,
+    };
+    let ticks = compute_sync_manager_watchdog_ticks(duration, divider);
+    subdevice
+        .register_write::<u16>(RegisterAddress::SyncManagerWatchdog, ticks)
+        .await?;
+
+    let entry = ConfiguredWatchdog::new(
+        device_address,
+        subdevice.name().to_string(),
+        divider,
+        original_ticks,
+        ticks,
+    );
+    tracing::debug!(
+        device_address = format_args!("{device_address:#06x}"),
+        watchdog_divider = divider,
+        ?original_ticks,
+        watchdog_ticks = ticks,
+        effective_ms = entry.effective_duration.as_millis() as u64,
+        "configured SyncManager watchdog"
+    );
+    Ok(entry)
+}
+
+async fn apply_default_watchdog_to_subdevice(
+    subdevice: SubDeviceRef<'_, &SubDevice>,
+    target_duration: Duration,
+) -> Result<Option<ConfiguredWatchdog>, ChannelError> {
+    let device_address = subdevice.configured_address();
+    let divider = classify_watchdog_divider_read(
+        subdevice
+            .register_read::<u16>(RegisterAddress::WatchdogDivider)
+            .await,
+    )?;
+    let WatchdogRegisterRead::Value(original_ticks) = classify_watchdog_register_result(
+        subdevice
+            .register_read::<u16>(RegisterAddress::SyncManagerWatchdog)
+            .await,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    if original_ticks == 0 {
+        return Ok(None);
+    }
+
+    let target_ticks = compute_sync_manager_watchdog_ticks(target_duration, divider);
+    if original_ticks >= target_ticks {
+        return Ok(Some(ConfiguredWatchdog::unchanged(
+            device_address,
+            subdevice.name().to_string(),
+            divider,
+            original_ticks,
+        )));
+    }
+
+    let write_outcome = classify_watchdog_register_result(
+        subdevice
+            .register_write::<u16>(RegisterAddress::SyncManagerWatchdog, target_ticks)
+            .await,
+    )?;
+    if matches!(write_outcome, WatchdogRegisterRead::Unsupported) {
+        return Ok(Some(ConfiguredWatchdog::unchanged(
+            device_address,
+            subdevice.name().to_string(),
+            divider,
+            original_ticks,
+        )));
+    }
+
+    let entry = ConfiguredWatchdog::new(
+        device_address,
+        subdevice.name().to_string(),
+        divider,
+        Some(original_ticks),
+        target_ticks,
+    );
+    tracing::debug!(
+        device_address = format_args!("{device_address:#06x}"),
+        name = entry.name(),
+        watchdog_divider = divider,
+        original_ticks,
+        watchdog_ticks = target_ticks,
+        effective_ms = entry.effective_duration.as_millis() as u64,
+        "applied default SyncManager watchdog"
+    );
+    Ok(Some(entry))
+}
+
+struct WatchdogRevertSummary {
+    requested_ms: u64,
+    restored_ticks: u16,
+    restored_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogProbeSlot {
+    Settled,
+    NeedSafeOpRequest,
+    WaitingSafeOp,
+    NeedStatusCode,
+    NeedPreOpAck,
+    WaitingPreOpAck { ack_sent_at: Instant },
+    NeedRestoreWatchdog,
+    NeedPostRestoreSafeOpRequest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogProbeOp {
+    WriteAlControl { address: u16, value: u16 },
+    ReadAlStatus { address: u16 },
+    ReadAlStatusCode { address: u16 },
+    WriteWatchdogTicks { address: u16, ticks: u16 },
+}
+
+enum WatchdogProbeIoResult {
+    Write(Result<(), Error>),
+    Status(Result<u16, Error>),
+    StatusCode(Result<AlStatusCode, Error>),
+}
+
+struct WatchdogProbeState {
+    slots: Vec<WatchdogProbeSlot>,
+}
+
+impl WatchdogProbeState {
+    fn new(configured: &[ConfiguredWatchdog]) -> Self {
+        let slots = configured
+            .iter()
+            .map(|entry| {
+                if entry.needs_probe() {
+                    WatchdogProbeSlot::NeedSafeOpRequest
+                } else {
+                    WatchdogProbeSlot::Settled
+                }
+            })
+            .collect();
+        Self { slots }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| !matches!(slot, WatchdogProbeSlot::Settled))
+    }
+
+    fn next_op(&self, idx: usize, entry: &ConfiguredWatchdog) -> Option<WatchdogProbeOp> {
+        let address = entry.device_address();
+        match *self.slots.get(idx)? {
+            WatchdogProbeSlot::Settled => None,
+            WatchdogProbeSlot::NeedSafeOpRequest
+            | WatchdogProbeSlot::NeedPostRestoreSafeOpRequest => {
+                Some(WatchdogProbeOp::WriteAlControl {
+                    address,
+                    value: AL_CONTROL_SAFEOP,
+                })
+            }
+            WatchdogProbeSlot::WaitingSafeOp | WatchdogProbeSlot::WaitingPreOpAck { .. } => {
+                Some(WatchdogProbeOp::ReadAlStatus { address })
+            }
+            WatchdogProbeSlot::NeedStatusCode => {
+                Some(WatchdogProbeOp::ReadAlStatusCode { address })
+            }
+            WatchdogProbeSlot::NeedPreOpAck => Some(WatchdogProbeOp::WriteAlControl {
+                address,
+                value: AL_CONTROL_PREOP_ACK,
+            }),
+            WatchdogProbeSlot::NeedRestoreWatchdog => entry
+                .original_ticks()
+                .map(|ticks| WatchdogProbeOp::WriteWatchdogTicks { address, ticks }),
+        }
+    }
+
+    fn apply_result(
+        &mut self,
+        idx: usize,
+        entry: &mut ConfiguredWatchdog,
+        result: WatchdogProbeIoResult,
+        now: Instant,
+    ) {
+        match result {
+            WatchdogProbeIoResult::Write(res) => self.on_write_result(idx, entry, res, now),
+            WatchdogProbeIoResult::Status(res) => self.on_status_read(idx, entry, res, now),
+            WatchdogProbeIoResult::StatusCode(res) => self.on_status_code_read(idx, entry, res),
+        }
+    }
+
+    fn on_write_result(
+        &mut self,
+        idx: usize,
+        entry: &mut ConfiguredWatchdog,
+        res: Result<(), Error>,
+        now: Instant,
+    ) {
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return;
+        };
+        let Ok(()) = res.inspect_err(|err| {
+            tracing::warn!(
+                device_address = format_args!("{:#06x}", entry.device_address()),
+                name = entry.name(),
+                phase = ?slot,
+                %err,
+                "SyncManager watchdog probe write failed; retrying"
+            );
+        }) else {
+            return;
+        };
+
+        match *slot {
+            WatchdogProbeSlot::NeedSafeOpRequest
+            | WatchdogProbeSlot::NeedPostRestoreSafeOpRequest => {
+                *slot = WatchdogProbeSlot::WaitingSafeOp;
+            }
+            WatchdogProbeSlot::NeedPreOpAck => {
+                *slot = WatchdogProbeSlot::WaitingPreOpAck { ack_sent_at: now };
+            }
+            WatchdogProbeSlot::NeedRestoreWatchdog => {
+                if let Some(summary) = entry.mark_reverted() {
+                    tracing::warn!(
+                        device_address = format_args!("{:#06x}", entry.device_address()),
+                        name = entry.name(),
+                        requested_ms = summary.requested_ms,
+                        restored_ticks = summary.restored_ticks,
+                        restored_ms = summary.restored_ms,
+                        "subdevice rejected raised SyncManager watchdog with 0x001F; restored factory register value"
+                    );
+                }
+                *slot = WatchdogProbeSlot::NeedPostRestoreSafeOpRequest;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_status_read(
+        &mut self,
+        idx: usize,
+        entry: &ConfiguredWatchdog,
+        res: Result<u16, Error>,
+        now: Instant,
+    ) {
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return;
+        };
+        let current = *slot;
+        let Ok(raw_status) = res else {
+            if let WatchdogProbeSlot::WaitingPreOpAck { ack_sent_at } = current
+                && now.saturating_duration_since(ack_sent_at) >= SAFEOP_WATCHDOG_ACK_TIMEOUT
+            {
+                tracing::warn!(
+                    device_address = format_args!("{:#06x}", entry.device_address()),
+                    name = entry.name(),
+                    "timed out waiting for PreOp ACK confirmation during watchdog fallback; retrying ACK"
+                );
+                *slot = WatchdogProbeSlot::NeedPreOpAck;
+            }
+            return;
+        };
+
+        let (state, error_flag) = decode_al_status(raw_status);
+        match current {
+            WatchdogProbeSlot::WaitingSafeOp => {
+                if state == Some(SubDeviceState::SafeOp) && !error_flag {
+                    *slot = WatchdogProbeSlot::Settled;
+                } else if error_flag {
+                    *slot = WatchdogProbeSlot::NeedStatusCode;
+                }
+            }
+            WatchdogProbeSlot::WaitingPreOpAck { ack_sent_at } => {
+                if !error_flag {
+                    *slot = WatchdogProbeSlot::NeedRestoreWatchdog;
+                } else if now.saturating_duration_since(ack_sent_at) >= SAFEOP_WATCHDOG_ACK_TIMEOUT
+                {
+                    tracing::warn!(
+                        device_address = format_args!("{:#06x}", entry.device_address()),
+                        name = entry.name(),
+                        raw_al_status = format_args!("{raw_status:#06x}"),
+                        "AL error flag remained set after PreOp ACK; retrying ACK instead of writing 0x0420"
+                    );
+                    *slot = WatchdogProbeSlot::NeedPreOpAck;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_status_code_read(
+        &mut self,
+        idx: usize,
+        entry: &ConfiguredWatchdog,
+        res: Result<AlStatusCode, Error>,
+    ) {
+        let Some(slot) = self.slots.get_mut(idx) else {
+            return;
+        };
+        let Ok(code) = res.inspect_err(|err| {
+            tracing::warn!(
+                device_address = format_args!("{:#06x}", entry.device_address()),
+                name = entry.name(),
+                %err,
+                "failed to read AL status code during watchdog probe; retrying"
+            );
+        }) else {
+            return;
+        };
+
+        if code == AlStatusCode::InvalidWatchdogConfiguration
+            && !entry.is_reverted()
+            && entry.original_ticks().is_some()
+        {
+            *slot = WatchdogProbeSlot::NeedPreOpAck;
+        } else {
+            // Non-0x001F AL error (or 0x001F persisted after factory restore): stop probing so
+            // `group.into_safe_op` reports the real AL error.
+            *slot = WatchdogProbeSlot::Settled;
+        }
+    }
+
+    fn log_unsettled(&self, configured: &[ConfiguredWatchdog]) {
+        for (slot, entry) in self.slots.iter().zip(configured.iter()) {
+            if matches!(slot, WatchdogProbeSlot::Settled) {
+                continue;
+            }
+            tracing::warn!(
+                device_address = format_args!("{:#06x}", entry.device_address()),
+                name = entry.name(),
+                phase = ?slot,
+                reverted = entry.is_reverted(),
+                "SyncManager watchdog SafeOp probe timed out before subdevice settled"
+            );
+        }
+    }
+}
+
+fn step_watchdog_probe_round(
+    rt: &Runtime,
+    maindevice: &MainDevice<'_>,
+    probe: &mut WatchdogProbeState,
+    configured: &mut [ConfiguredWatchdog],
+) {
+    for (idx, entry) in configured.iter_mut().enumerate() {
+        let Some(op) = probe.next_op(idx, entry) else {
+            continue;
+        };
+        let result = execute_watchdog_probe_op(rt, maindevice, op);
+        probe.apply_result(idx, entry, result, Instant::now());
+    }
+}
+
+fn execute_watchdog_probe_op(
+    rt: &Runtime,
+    maindevice: &MainDevice<'_>,
+    op: WatchdogProbeOp,
+) -> WatchdogProbeIoResult {
+    match op {
+        WatchdogProbeOp::WriteAlControl { address, value } => {
+            let res = rt
+                .block_on(
+                    Command::fpwr(address, RegisterAddress::AlControl.into())
+                        .send_receive::<u16>(maindevice, value),
+                )
+                .map(|_| ());
+            WatchdogProbeIoResult::Write(res)
+        }
+        WatchdogProbeOp::ReadAlStatus { address } => {
+            let res = rt.block_on(
+                Command::fprd(address, RegisterAddress::AlStatus.into()).receive::<u16>(maindevice),
+            );
+            WatchdogProbeIoResult::Status(res)
+        }
+        WatchdogProbeOp::ReadAlStatusCode { address } => {
+            let res = rt.block_on(
+                Command::fprd(address, RegisterAddress::AlStatusCode.into())
+                    .receive::<AlStatusCode>(maindevice),
+            );
+            WatchdogProbeIoResult::StatusCode(res)
+        }
+        WatchdogProbeOp::WriteWatchdogTicks { address, ticks } => {
+            let res = rt
+                .block_on(
+                    Command::fpwr(address, RegisterAddress::SyncManagerWatchdog.into())
+                        .send_receive::<u16>(maindevice, ticks),
+                )
+                .map(|_| ());
+            WatchdogProbeIoResult::Write(res)
+        }
+    }
 }
 
 pub(crate) fn classify_watchdog_divider_read(
-    result: Result<u16, ethercrab::error::Error>,
+    result: Result<u16, Error>,
 ) -> Result<u16, ChannelError> {
-    match result {
-        Ok(divider) => Ok(divider),
-        // ESCs that do not expose 0x0400 answer with WorkingCounter=0; fall back to standard divider.
-        Err(ethercrab::error::Error::WorkingCounter { .. }) => Ok(DEFAULT_WATCHDOG_DIVIDER),
-        Err(err) => Err(err.into()),
-    }
+    result.or_else(|err| {
+        if matches!(err, Error::WorkingCounter { .. }) {
+            // ESCs that do not expose 0x0400 answer with WKC=0; fall back to ETG.1000.4 default.
+            Ok(DEFAULT_WATCHDOG_DIVIDER)
+        } else {
+            Err(err.into())
+        }
+    })
 }
 
 pub(crate) fn classify_watchdog_register_result<T>(
-    result: Result<T, ethercrab::error::Error>,
-) -> Result<Option<T>, ChannelError> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        // Subdevices without an accessible 0x0420 register answer with WorkingCounter=0.
-        Err(ethercrab::error::Error::WorkingCounter { .. }) => Ok(None),
-        Err(err) => Err(err.into()),
-    }
+    result: Result<T, Error>,
+) -> Result<WatchdogRegisterRead<T>, ChannelError> {
+    result.map(WatchdogRegisterRead::Value).or_else(|err| {
+        if matches!(err, Error::WorkingCounter { .. }) {
+            Ok(WatchdogRegisterRead::Unsupported)
+        } else {
+            Err(err.into())
+        }
+    })
 }
 
 pub(crate) fn compute_sync_manager_watchdog_ticks(
@@ -228,309 +867,44 @@ pub(crate) fn watchdog_ticks_to_duration(ticks: u16, watchdog_divider: u16) -> D
     Duration::from_nanos(ns.min(u128::from(u64::MAX)) as u64)
 }
 
-/// Computes `op_mask_stale_threshold` as the minimum effective watchdog across all active
-/// subdevices (floored at [`crate::op_cycle::OP_MASK_STALE_THRESHOLD`]).
-pub(crate) fn compute_effective_stale_threshold(
-    configured: &[ConfiguredWatchdog],
-    fallback_threshold: Duration,
-) -> Duration {
-    let floor = crate::op_cycle::OP_MASK_STALE_THRESHOLD;
-    let min_active = configured
-        .iter()
-        .map(|entry| entry.effective_duration)
-        .filter(|dur| !dur.is_zero())
-        .min();
-    min_active.unwrap_or(fallback_threshold).max(floor)
-}
-
-pub(crate) fn set_sync_manager_watchdog_tracked(
-    group: &SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN>,
-    maindevice: &MainDevice,
-    device_address: u16,
-    duration: Duration,
-) -> Result<ConfiguredWatchdog, ChannelError> {
-    let rt = get_async_runtime();
-    rt.block_on(async {
-        for subdevice in group.iter(maindevice) {
-            if subdevice.configured_address() == device_address {
-                let divider_res = subdevice
-                    .register_read::<u16>(ethercrab::RegisterAddress::WatchdogDivider)
-                    .await;
-                let divider = classify_watchdog_divider_read(divider_res)?;
-                let original_ticks = classify_watchdog_register_result(
-                    subdevice
-                        .register_read::<u16>(ethercrab::RegisterAddress::SyncManagerWatchdog)
-                        .await,
-                )?
-                .unwrap_or(0);
-                let ticks = compute_sync_manager_watchdog_ticks(duration, divider);
-                subdevice
-                    .register_write::<u16>(ethercrab::RegisterAddress::SyncManagerWatchdog, ticks)
-                    .await?;
-                tracing::debug!(
-                    device_address = format_args!("{device_address:#06x}"),
-                    watchdog_divider = divider,
-                    original_ticks,
-                    watchdog_ticks = ticks,
-                    duration_ms = duration.as_millis() as u64,
-                    "configured SyncManager watchdog"
-                );
-                return Ok(ConfiguredWatchdog {
-                    device_address,
-                    name: subdevice.name().to_string(),
-                    divider,
-                    original_ticks,
-                    effective_duration: duration,
-                    changed: original_ticks > 0 && ticks != original_ticks,
-                    reverted: false,
-                });
-            }
-        }
-        Err(ChannelError::UnknownSubdevice(device_address))
-    })
-}
-
-/// Applies `target_duration` to every subdevice without an explicit override whose factory
-/// SyncManager watchdog (`0x0420`) is active (`> 0`) and shorter than `target_duration`.
-/// Subdevices without an accessible `0x0420` register (`WorkingCounter`) are skipped cleanly.
-pub(crate) fn apply_default_sync_manager_watchdogs(
-    group: &SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN>,
-    maindevice: &MainDevice,
-    target_duration: Duration,
-    explicit_addresses: &[u16],
-) -> Result<Vec<ConfiguredWatchdog>, ChannelError> {
-    let rt = get_async_runtime();
-    rt.block_on(async {
-        let mut tracked = Vec::new();
-        for subdevice in group.iter(maindevice) {
-            let device_address = subdevice.configured_address();
-            if explicit_addresses.contains(&device_address) {
-                continue;
-            }
-
-            let divider = classify_watchdog_divider_read(
-                subdevice
-                    .register_read::<u16>(ethercrab::RegisterAddress::WatchdogDivider)
-                    .await,
-            )?;
-            let Some(original_ticks) = classify_watchdog_register_result(
-                subdevice
-                    .register_read::<u16>(ethercrab::RegisterAddress::SyncManagerWatchdog)
-                    .await,
-            )?
-            else {
-                continue;
-            };
-
-            if original_ticks == 0 {
-                continue;
-            }
-
-            let target_ticks = compute_sync_manager_watchdog_ticks(target_duration, divider);
-            if original_ticks >= target_ticks {
-                let effective_duration = watchdog_ticks_to_duration(original_ticks, divider);
-                tracked.push(ConfiguredWatchdog {
-                    device_address,
-                    name: subdevice.name().to_string(),
-                    divider,
-                    original_ticks,
-                    effective_duration,
-                    changed: false,
-                    reverted: false,
-                });
-                continue;
-            }
-
-            let wrote = classify_watchdog_register_result(
-                subdevice
-                    .register_write::<u16>(
-                        ethercrab::RegisterAddress::SyncManagerWatchdog,
-                        target_ticks,
-                    )
-                    .await,
-            )?;
-            if wrote.is_none() {
-                let effective_duration = watchdog_ticks_to_duration(original_ticks, divider);
-                tracked.push(ConfiguredWatchdog {
-                    device_address,
-                    name: subdevice.name().to_string(),
-                    divider,
-                    original_ticks,
-                    effective_duration,
-                    changed: false,
-                    reverted: false,
-                });
-                continue;
-            }
-
-            tracing::debug!(
-                device_address = format_args!("{device_address:#06x}"),
-                name = subdevice.name(),
-                watchdog_divider = divider,
-                original_ticks,
-                watchdog_ticks = target_ticks,
-                duration_ms = target_duration.as_millis() as u64,
-                "applied default SyncManager watchdog"
-            );
-
-            tracked.push(ConfiguredWatchdog {
-                device_address,
-                name: subdevice.name().to_string(),
-                divider,
-                original_ticks,
-                effective_duration: target_duration,
-                changed: true,
-                reverted: false,
-            });
-        }
-        Ok(tracked)
-    })
-}
-
-/// Probes `PreOp+PDI -> SafeOp` on subdevices whose SyncManager watchdog was raised before
-/// calling `group.into_safe_op()`. Any subdevice rejecting the raised value with AL status
-/// `0x001F` (`InvalidWatchdogConfiguration`) is acknowledged, restored to its previously read
-/// factory `0x0420` register value, and re-requested into `SafeOp` without stalling the 20 s
-/// group transition timeout.
-pub(crate) async fn probe_safeop_with_watchdog_fallback(
-    maindevice: &MainDevice<'_>,
-    configured: &mut [ConfiguredWatchdog],
-) {
-    let any_changed = configured.iter().any(|entry| entry.changed);
-    if !any_changed {
-        return;
-    }
-
-    for entry in configured.iter() {
-        if entry.changed {
-            let _ = ethercrab::Command::fpwr(
-                entry.device_address,
-                ethercrab::RegisterAddress::AlControl.into(),
-            )
-            .send(maindevice, AL_CONTROL_SAFEOP)
-            .await;
-        }
-    }
-
-    let mut settled = vec![false; configured.len()];
-    for (idx, entry) in configured.iter().enumerate() {
-        if !entry.changed {
-            settled[idx] = true;
-        }
-    }
-
-    let started = std::time::Instant::now();
-    while started.elapsed() < SAFEOP_WATCHDOG_PROBE_TIMEOUT && settled.iter().any(|done| !*done) {
-        for (idx, entry) in configured.iter_mut().enumerate() {
-            if settled[idx] {
-                continue;
-            }
-
-            let Ok(raw_status) = ethercrab::Command::fprd(
-                entry.device_address,
-                ethercrab::RegisterAddress::AlStatus.into(),
-            )
-            .receive::<u16>(maindevice)
-            .await
-            else {
-                continue;
-            };
-
-            let (state, error_flag) = crate::al_diagnostics::decode_al_status(raw_status);
-            if state == Some(ethercrab::SubDeviceState::SafeOp) && !error_flag {
-                settled[idx] = true;
-                continue;
-            }
-
-            if !error_flag {
-                continue;
-            }
-
-            let code = ethercrab::Command::fprd(
-                entry.device_address,
-                ethercrab::RegisterAddress::AlStatusCode.into(),
-            )
-            .ignore_wkc()
-            .receive::<ethercrab::AlStatusCode>(maindevice)
-            .await
-            .ok();
-
-            if code == Some(ethercrab::AlStatusCode::InvalidWatchdogConfiguration)
-                && !entry.reverted
-            {
-                let _ = ethercrab::Command::fpwr(
-                    entry.device_address,
-                    ethercrab::RegisterAddress::AlControl.into(),
-                )
-                .send(maindevice, AL_CONTROL_PREOP_ACK)
-                .await;
-
-                let ack_started = std::time::Instant::now();
-                while ack_started.elapsed() < SAFEOP_WATCHDOG_ACK_TIMEOUT {
-                    if let Ok(ack_status) = ethercrab::Command::fprd(
-                        entry.device_address,
-                        ethercrab::RegisterAddress::AlStatus.into(),
-                    )
-                    .receive::<u16>(maindevice)
-                    .await
-                    {
-                        let (_, still_err) = crate::al_diagnostics::decode_al_status(ack_status);
-                        if !still_err {
-                            break;
-                        }
-                    }
-                    std::thread::sleep(SAFEOP_WATCHDOG_POLL_INTERVAL);
-                }
-
-                let _ = ethercrab::Command::fpwr(
-                    entry.device_address,
-                    ethercrab::RegisterAddress::SyncManagerWatchdog.into(),
-                )
-                .send(maindevice, entry.original_ticks)
-                .await;
-
-                let requested_ms = entry.effective_duration.as_millis() as u64;
-                let restored_duration =
-                    watchdog_ticks_to_duration(entry.original_ticks, entry.divider);
-                entry.effective_duration = restored_duration;
-                entry.reverted = true;
-
-                tracing::warn!(
-                    device_address = format_args!("{:#06x}", entry.device_address),
-                    name = entry.name.as_str(),
-                    requested_ms,
-                    restored_ticks = entry.original_ticks,
-                    restored_ms = restored_duration.as_millis() as u64,
-                    "subdevice rejected raised SyncManager watchdog with 0x001F; restored factory register value"
-                );
-
-                let _ = ethercrab::Command::fpwr(
-                    entry.device_address,
-                    ethercrab::RegisterAddress::AlControl.into(),
-                )
-                .send(maindevice, AL_CONTROL_SAFEOP)
-                .await;
-            } else {
-                // Non-0x001F AL error: stop probing this device so `group.into_safe_op` reports it.
-                settled[idx] = true;
-            }
-        }
-
-        if settled.iter().any(|done| !*done) {
-            std::thread::sleep(SAFEOP_WATCHDOG_POLL_INTERVAL);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        ConfiguredWatchdog, DEFAULT_WATCHDOG_DIVIDER, classify_watchdog_divider_read,
-        classify_watchdog_register_result, compute_effective_stale_threshold,
-        compute_sync_manager_watchdog_ticks, watchdog_ticks_to_duration,
-    };
-    use ethercrab::error::{Error, TimeoutError};
     use std::time::Duration;
+    use std::time::Instant;
+
+    use ethercrab::AlStatusCode;
+    use ethercrab::error::Error;
+    use ethercrab::error::TimeoutError;
+
+    use super::AL_CONTROL_PREOP_ACK;
+    use super::AL_CONTROL_SAFEOP;
+    use super::ConfiguredWatchdog;
+    use super::DEFAULT_WATCHDOG_DIVIDER;
+    use super::SAFEOP_WATCHDOG_ACK_TIMEOUT;
+    use super::WatchdogBusCoverage;
+    use super::WatchdogProbeIoResult;
+    use super::WatchdogProbeOp;
+    use super::WatchdogProbeState;
+    use super::WatchdogRegisterRead;
+    use super::classify_watchdog_divider_read;
+    use super::classify_watchdog_register_result;
+    use super::compute_effective_stale_threshold;
+    use super::compute_sync_manager_watchdog_ticks;
+    use super::watchdog_ticks_to_duration;
+
+    fn make_entry(
+        addr: u16,
+        original_ticks: Option<u16>,
+        applied_ticks: u16,
+    ) -> ConfiguredWatchdog {
+        ConfiguredWatchdog::new(
+            addr,
+            format!("dev-{addr:#x}"),
+            DEFAULT_WATCHDOG_DIVIDER,
+            original_ticks,
+            applied_ticks,
+        )
+    }
 
     #[test]
     fn compute_sync_manager_watchdog_ticks_matches_etg1000_formula_and_bounds() {
@@ -592,31 +966,35 @@ mod tests {
 
     #[test]
     fn classify_watchdog_divider_read_falls_back_on_wkc_only_and_propagates_transport_errors() {
-        assert_eq!(classify_watchdog_divider_read(Ok(1248)).unwrap(), 1248);
+        assert_eq!(
+            classify_watchdog_divider_read(Ok(1248)).expect("valid divider read must succeed"),
+            1248
+        );
         assert_eq!(
             classify_watchdog_divider_read(Err(Error::WorkingCounter {
                 expected: 1,
                 received: 0,
             }))
-            .unwrap(),
+            .expect("WKC=0 divider read must fall back to ETG.1000.4 default"),
             DEFAULT_WATCHDOG_DIVIDER
         );
         assert!(classify_watchdog_divider_read(Err(Error::Timeout(TimeoutError::Pdu))).is_err());
     }
 
     #[test]
-    fn classify_watchdog_register_result_skips_wkc_and_propagates_transport_errors() {
+    fn classify_watchdog_register_result_distinguishes_value_unsupported_and_transport_error() {
         assert_eq!(
-            classify_watchdog_register_result(Ok(1000u16)).unwrap(),
-            Some(1000)
+            classify_watchdog_register_result(Ok(1000u16))
+                .expect("valid register read must return Value"),
+            WatchdogRegisterRead::Value(1000)
         );
         assert_eq!(
             classify_watchdog_register_result::<u16>(Err(Error::WorkingCounter {
                 expected: 1,
                 received: 0,
             }))
-            .unwrap(),
-            None
+            .expect("WKC=0 register access must return Unsupported"),
+            WatchdogRegisterRead::Unsupported
         );
         assert!(
             classify_watchdog_register_result::<u16>(Err(Error::Timeout(TimeoutError::Pdu)))
@@ -625,57 +1003,353 @@ mod tests {
     }
 
     #[test]
-    fn compute_effective_stale_threshold_uses_minimum_active_watchdog_and_respects_100ms_floor() {
-        let entry = |addr: u16, dur_ms: u64, reverted: bool| ConfiguredWatchdog {
-            device_address: addr,
-            name: format!("dev-{addr:#x}"),
-            divider: DEFAULT_WATCHDOG_DIVIDER,
-            original_ticks: 1000,
-            effective_duration: Duration::from_millis(dur_ms),
-            changed: true,
-            reverted,
-        };
+    fn configured_watchdog_clamps_effective_duration_and_preserves_original_ticks_on_reconfig() {
+        // Requesting 30 s clamps hardware to u16::MAX (6.5535 s at default divider), not 30 s.
+        let clamped_ticks =
+            compute_sync_manager_watchdog_ticks(Duration::from_secs(30), DEFAULT_WATCHDOG_DIVIDER);
+        let clamped = make_entry(0x1001, Some(1000), clamped_ticks);
+        assert_eq!(
+            clamped.active_effective_duration(),
+            Some(watchdog_ticks_to_duration(
+                u16::MAX,
+                DEFAULT_WATCHDOG_DIVIDER
+            ))
+        );
+        assert!(clamped.needs_probe());
 
-        // All terminals accepted 400 ms -> threshold is 400 ms.
+        let mut configured = Vec::new();
+        let mut explicit = Vec::new();
+        ConfiguredWatchdog::record_explicit_override(
+            &mut configured,
+            &mut explicit,
+            make_entry(0x1002, Some(1000), 4000),
+        );
+        assert_eq!(explicit, vec![0x1002]);
+        assert!(configured[0].needs_probe());
+
+        // Re-applying 400 ms reads 4000 from 0x0420 on the wire, but changed must compare against
+        // preserved original factory ticks (1000), keeping needs_probe() == true.
+        ConfiguredWatchdog::record_explicit_override(
+            &mut configured,
+            &mut explicit,
+            make_entry(0x1002, Some(4000), 4000),
+        );
+        assert_eq!(configured.len(), 1);
+        assert_eq!(explicit, vec![0x1002]);
+        assert_eq!(configured[0].original_ticks(), Some(1000));
+        assert!(configured[0].needs_probe());
+
+        // Re-applying factory 100 ms (1000 ticks) matches preserved original_ticks -> changed = false.
+        ConfiguredWatchdog::record_explicit_override(
+            &mut configured,
+            &mut explicit,
+            make_entry(0x1002, Some(4000), 1000),
+        );
+        assert!(!configured[0].needs_probe());
+        assert_eq!(
+            configured[0].active_effective_duration(),
+            Some(Duration::from_millis(100))
+        );
+
+        // Unreadable (None) and disabled (Some(0)) are distinct and neither triggers 0x001F revert.
+        let unreadable = make_entry(0x1003, None, 4000);
+        let disabled = make_entry(0x1004, Some(0), 4000);
+        assert_eq!(unreadable.original_ticks(), None);
+        assert_eq!(disabled.original_ticks(), Some(0));
+        assert!(!unreadable.needs_probe());
+        assert!(!disabled.needs_probe());
+    }
+
+    #[test]
+    fn compute_effective_stale_threshold_enforces_complete_bus_coverage_and_100ms_floor() {
+        let accepted = make_entry(0x1001, Some(1000), 4000);
+        let accepted_two = make_entry(0x1002, Some(1000), 4000);
+        let mut reverted_300 = make_entry(0x1002, Some(3000), 4000);
+        reverted_300
+            .mark_reverted()
+            .expect("entry with factory ticks must revert");
+        let mut reverted_100 = make_entry(0x1002, Some(1000), 4000);
+        reverted_100
+            .mark_reverted()
+            .expect("entry with factory ticks must revert");
+        let mut reverted_50 = make_entry(0x1001, Some(500), 4000);
+        reverted_50
+            .mark_reverted()
+            .expect("entry with factory ticks must revert");
+
+        // Mixed bus with Partial coverage must remain capped at 100 ms even when entries are 400 ms.
         assert_eq!(
             compute_effective_stale_threshold(
-                &[entry(0x1001, 400, false), entry(0x1002, 400, false)],
+                std::slice::from_ref(&accepted),
+                WatchdogBusCoverage::Partial,
+                Duration::from_millis(100),
+            ),
+            Duration::from_millis(100)
+        );
+
+        assert_eq!(
+            compute_effective_stale_threshold(
+                &[accepted.clone(), accepted_two],
+                WatchdogBusCoverage::Complete,
                 Duration::from_millis(100),
             ),
             Duration::from_millis(400)
         );
-
-        // One terminal reverted to its 300 ms factory default -> threshold becomes 300 ms.
         assert_eq!(
             compute_effective_stale_threshold(
-                &[entry(0x1001, 400, false), entry(0x1002, 300, true)],
+                &[accepted.clone(), reverted_300],
+                WatchdogBusCoverage::Complete,
                 Duration::from_millis(100),
             ),
             Duration::from_millis(300)
         );
-
-        // One terminal reverted to 100 ms -> threshold becomes 100 ms.
         assert_eq!(
             compute_effective_stale_threshold(
-                &[entry(0x1001, 400, false), entry(0x1002, 100, true)],
+                &[accepted, reverted_100],
+                WatchdogBusCoverage::Complete,
                 Duration::from_millis(100),
             ),
             Duration::from_millis(100)
         );
-
-        // Factory value below 100 ms still respects the 100 ms floor.
         assert_eq!(
             compute_effective_stale_threshold(
-                &[entry(0x1001, 50, true)],
+                &[reverted_50],
+                WatchdogBusCoverage::Complete,
                 Duration::from_millis(100),
             ),
             Duration::from_millis(100)
         );
-
-        // Empty list falls back to existing threshold (floored at 100 ms).
         assert_eq!(
-            compute_effective_stale_threshold(&[], Duration::from_millis(100)),
+            compute_effective_stale_threshold(
+                &[],
+                WatchdogBusCoverage::Complete,
+                Duration::from_millis(100),
+            ),
             Duration::from_millis(100)
         );
+    }
+
+    #[test]
+    fn watchdog_probe_retries_wkc_and_write_errors_and_only_marks_reverted_after_confirmed_restore()
+    {
+        let mut entries = [make_entry(0x1001, Some(1000), 4000)];
+        let mut probe = WatchdogProbeState::new(&entries);
+        let t0 = Instant::now();
+        let wkc_err = || Error::WorkingCounter {
+            expected: 1,
+            received: 0,
+        };
+
+        // 1. Initial SafeOp request retries when FPWR fails on the wire.
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteAlControl {
+                address: 0x1001,
+                value: AL_CONTROL_SAFEOP,
+            })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Write(Err(wkc_err())),
+            t0,
+        );
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteAlControl {
+                address: 0x1001,
+                value: AL_CONTROL_SAFEOP,
+            })
+        );
+        probe.apply_result(0, &mut entries[0], WatchdogProbeIoResult::Write(Ok(())), t0);
+
+        // 2. AlStatus reports PreOp + ERR (0x0012) -> moves to NeedStatusCode.
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::ReadAlStatus { address: 0x1001 })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Status(Ok(0x0012)),
+            t0,
+        );
+
+        // 3. AlStatusCode read failure (WKC=0 / Timeout) MUST retry instead of falsely settling!
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::ReadAlStatusCode { address: 0x1001 })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::StatusCode(Err(wkc_err())),
+            t0,
+        );
+        assert!(probe.has_pending());
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::ReadAlStatusCode { address: 0x1001 })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::StatusCode(Err(Error::Timeout(TimeoutError::Pdu))),
+            t0,
+        );
+        assert!(probe.has_pending());
+
+        // 4. Confirmed 0x001F transitions to NeedPreOpAck; failed ACK FPWR retries without writing 0x0420.
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::StatusCode(Ok(AlStatusCode::InvalidWatchdogConfiguration)),
+            t0,
+        );
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteAlControl {
+                address: 0x1001,
+                value: AL_CONTROL_PREOP_ACK,
+            })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Write(Err(wkc_err())),
+            t0,
+        );
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteAlControl {
+                address: 0x1001,
+                value: AL_CONTROL_PREOP_ACK,
+            })
+        );
+        probe.apply_result(0, &mut entries[0], WatchdogProbeIoResult::Write(Ok(())), t0);
+
+        // 5. If error flag stays latched past ACK timeout, re-send PreOp ACK instead of writing 0x0420.
+        let t_ack_timeout = t0 + SAFEOP_WATCHDOG_ACK_TIMEOUT;
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Status(Ok(0x0012)),
+            t_ack_timeout,
+        );
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteAlControl {
+                address: 0x1001,
+                value: AL_CONTROL_PREOP_ACK,
+            })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Write(Ok(())),
+            t_ack_timeout,
+        );
+
+        // 6. Error flag clears -> transitions to NeedRestoreWatchdog; failed 0x0420 write MUST NOT set reverted.
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Status(Ok(0x0002)),
+            t_ack_timeout + Duration::from_millis(10),
+        );
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteWatchdogTicks {
+                address: 0x1001,
+                ticks: 1000,
+            })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Write(Err(wkc_err())),
+            t_ack_timeout + Duration::from_millis(20),
+        );
+        assert!(!entries[0].is_reverted());
+        assert_eq!(
+            entries[0].active_effective_duration(),
+            Some(Duration::from_millis(400))
+        );
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteWatchdogTicks {
+                address: 0x1001,
+                ticks: 1000,
+            })
+        );
+
+        // 7. Confirmed 0x0420 restore marks reverted=true, restores effective_duration, and re-requests SafeOp.
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Write(Ok(())),
+            t_ack_timeout + Duration::from_millis(30),
+        );
+        assert!(entries[0].is_reverted());
+        assert_eq!(
+            entries[0].active_effective_duration(),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            probe.next_op(0, &entries[0]),
+            Some(WatchdogProbeOp::WriteAlControl {
+                address: 0x1001,
+                value: AL_CONTROL_SAFEOP,
+            })
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Write(Ok(())),
+            t_ack_timeout + Duration::from_millis(40),
+        );
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::Status(Ok(0x0004)),
+            t_ack_timeout + Duration::from_millis(50),
+        );
+        assert!(!probe.has_pending());
+    }
+
+    #[test]
+    fn watchdog_probe_settles_immediately_on_non_001f_or_repeated_001f_after_restore() {
+        let mut entries = [
+            make_entry(0x1001, Some(1000), 4000),
+            make_entry(0x1002, Some(1000), 4000),
+        ];
+        entries[1]
+            .mark_reverted()
+            .expect("entry with factory ticks must revert");
+        let mut probe = WatchdogProbeState::new(&entries);
+        let t0 = Instant::now();
+
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            probe.apply_result(idx, entry, WatchdogProbeIoResult::Write(Ok(())), t0);
+            probe.apply_result(idx, entry, WatchdogProbeIoResult::Status(Ok(0x0012)), t0);
+        }
+
+        // Non-0x001F error settles so group.into_safe_op surfaces it.
+        probe.apply_result(
+            0,
+            &mut entries[0],
+            WatchdogProbeIoResult::StatusCode(Ok(AlStatusCode::InvalidDcSyncConfiguration)),
+            t0,
+        );
+        assert!(!entries[0].is_reverted());
+
+        // Already-reverted entry hitting 0x001F again settles without looping.
+        probe.apply_result(
+            1,
+            &mut entries[1],
+            WatchdogProbeIoResult::StatusCode(Ok(AlStatusCode::InvalidWatchdogConfiguration)),
+            t0,
+        );
+        assert!(!probe.has_pending());
     }
 }

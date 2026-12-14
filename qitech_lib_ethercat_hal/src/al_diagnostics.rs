@@ -13,10 +13,16 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::{
-    BASE_SUBDEVICE_ADDRESS, ChannelError, DiagnosticRequest, DiagnosticResponse,
-    EtherCATController, EtherCATState, EthercatErr, MAX_SUBDEVICES, Mailbox, TripleBufProducer,
-};
+use crate::BASE_SUBDEVICE_ADDRESS;
+use crate::ChannelError;
+use crate::DiagnosticRequest;
+use crate::DiagnosticResponse;
+use crate::EtherCATController;
+use crate::EtherCATState;
+use crate::EthercatErr;
+use crate::MAX_SUBDEVICES;
+use crate::Mailbox;
+use crate::TripleBufProducer;
 
 const MAX_REPORTS: usize = 32;
 

@@ -165,9 +165,16 @@ pub trait EthercatDeviceProcessing {
     }
 
     /// Updates cached bus-level operational state for the underlying EtherCAT subdevice.
+    ///
+    /// The default implementation is a no-op; drivers that do not override this method do not
+    /// track per-subdevice OP transitions. Callers that need operational state for arbitrary
+    /// subdevices should read [`crate::EtherCATControl::check_all_op`] or
+    /// [`crate::EtherCATControl::subdevice_op_mask`] directly.
     fn set_bus_operational(&mut self, _operational: bool) {}
 
     /// Returns cached bus-level operational state for the underlying EtherCAT subdevice.
+    ///
+    /// Defaults to `true` on drivers that do not override [`Self::set_bus_operational`].
     fn is_bus_operational(&self) -> bool {
         true
     }
