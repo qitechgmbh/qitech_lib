@@ -281,7 +281,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                                 self.state.store(EtherCATState::Init.into(), Relaxed);
                                 send_response(
                                     msg.response_channel,
-                                    ChannelResponse::ChangeState(Err(err.into())),
+                                    ChannelResponse::ChangeState(Err(err)),
                                 );
                                 continue;
                             }
@@ -426,18 +426,18 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             maindevice,
             default_watchdog,
             &self.explicit_watchdog_addresses,
+            &mut self.configured_watchdogs,
         );
-        let Ok(defaults) = result.inspect_err(|err| {
+        let Ok(()) = result.inspect_err(|err| {
             tracing::warn!(
                 error = %err,
                 duration_ms = default_watchdog.as_millis() as u64,
-                "failed to apply default SyncManager watchdogs in PreOp; continuing with existing terminal settings"
+                "failed to apply default SyncManager watchdogs in PreOp; continuing with partial coverage"
             );
         }) else {
             self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
             return;
         };
-        self.configured_watchdogs.extend(defaults);
         self.watchdog_bus_coverage = WatchdogBusCoverage::Complete;
     }
 
@@ -453,10 +453,12 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         // Probe SafeOp watchdog acceptance before running the DC alignment exchange so a
         // 0x001F fallback never stalls between `next_cycle_wait` and `into_safe_op` / warmup.
         if !self.configured_watchdogs.is_empty() {
-            probe_safeop_with_watchdog_fallback(maindevice, &mut self.configured_watchdogs);
+            let outcome =
+                probe_safeop_with_watchdog_fallback(maindevice, &mut self.configured_watchdogs);
             if let Some(reason) = self.take_tx_rx_thread_exit() {
                 return Err(EthercatErr::TxRxThreadExited(reason));
             }
+            self.watchdog_bus_coverage = self.watchdog_bus_coverage.after_probe(outcome);
             self.op_mask_stale_threshold = compute_effective_stale_threshold(
                 &self.configured_watchdogs,
                 self.watchdog_bus_coverage,
@@ -1310,7 +1312,7 @@ fn setup_tx_rx_thread(
 fn handle_channel_requests(
     msg: ChannelRequest,
     maindev: &MainDevice<'_>,
-    mut preop_group: &mut PreopGroup,
+    preop_group: &mut PreopGroup,
     watchdogs: &mut PreopWatchdogState<'_>,
 ) -> Option<EtherCATThreadResponseChannel> {
     match msg.channel_request {
@@ -1387,7 +1389,7 @@ fn handle_channel_requests(
             None
         }
         ChannelRequests::EnableDCSync0(device_address) => {
-            let res = enable_dc_sync(&mut preop_group, maindev, device_address);
+            let res = enable_dc_sync(preop_group, maindev, device_address);
             send_response(
                 msg.response_channel,
                 ChannelResponse::EnableDCSync0Response(res),
@@ -1395,7 +1397,7 @@ fn handle_channel_requests(
             None
         }
         ChannelRequests::EnableDCSync01(device_address, sync1_period) => {
-            let res = enable_dc_sync01(&mut preop_group, maindev, device_address, sync1_period);
+            let res = enable_dc_sync01(preop_group, maindev, device_address, sync1_period);
             send_response(
                 msg.response_channel,
                 ChannelResponse::EnableDCSync01Response(res),
@@ -1420,7 +1422,7 @@ fn handle_channel_requests(
         }
         ChannelRequests::ConfigureOversampling(device_address, oversampling_settings) => {
             let res = configure_oversampling(
-                &mut preop_group,
+                preop_group,
                 maindev,
                 device_address,
                 &oversampling_settings,
@@ -1478,17 +1480,24 @@ fn compute_dc_frame_period_ns(
 ) -> u64 {
     const PGAIN: f64 = 0.01;
     const IGAIN: f64 = 0.00002;
+    if cycle_time_ns <= 0 {
+        return 0;
+    }
     // Send the frame 50% into the SYNC1 period; saturate when dc_system_time == 0 (e.g.
-    // after a DC reference clock power-cycle returns WKC=0).
+    // after a DC reference clock power-cycle returns WKC=0) and reduce modulo in u64 before
+    // casting to i64 so high-bit DC timestamps never flip sign.
     let sync_offset_ns: i64 = cycle_time_ns / 2;
-    state.delta = (dc_system_time.saturating_sub(sync_offset_ns as u64)) as i64 % cycle_time_ns;
+    let period_u64 = cycle_time_ns as u64;
+    state.delta = (dc_system_time.saturating_sub(sync_offset_ns as u64) % period_u64) as i64;
     if state.delta > sync_offset_ns {
         state.delta -= cycle_time_ns;
     }
     state.error = -state.delta;
-    state.integral += state.error;
+    state.integral = state.integral.saturating_add(state.error);
     let offsettime = ((state.error as f64 * PGAIN) + (state.integral as f64 * IGAIN)) as i64;
-    (cycle_time_ns + offsettime.clamp(-cycle_time_ns, cycle_time_ns)) as u64
+    cycle_time_ns
+        .saturating_add(offsettime.clamp(-cycle_time_ns, cycle_time_ns))
+        .max(0) as u64
 }
 
 fn poll_dc_static_sync_window(
@@ -1531,10 +1540,16 @@ struct DcDiffSample {
     reading: Result<u32, ethercrab::error::Error>,
 }
 
-enum DcDiffRead {
+enum DcDiffRead<'a> {
     Sample(i32),
     Unsupported,
-    TransportError,
+    TransportError(&'a ethercrab::error::Error),
+}
+
+struct DcWindowStats {
+    max_deviation: u32,
+    sampled_devices: usize,
+    had_read_error: bool,
 }
 
 fn should_poll_dc_sync_diff(
@@ -1545,14 +1560,14 @@ fn should_poll_dc_sync_diff(
     support.enhanced() && Some(configured_address) != dc_ref_address
 }
 
-fn classify_dc_diff_read(result: &Result<u32, ethercrab::error::Error>) -> DcDiffRead {
+fn classify_dc_diff_read(result: &Result<u32, ethercrab::error::Error>) -> DcDiffRead<'_> {
     result.as_ref().map_or_else(
         |err| {
             // ESCs without register 0x092C (DcSystemTimeDifference) answer with WorkingCounter=0.
             if matches!(err, ethercrab::error::Error::WorkingCounter { .. }) {
                 DcDiffRead::Unsupported
             } else {
-                DcDiffRead::TransportError
+                DcDiffRead::TransportError(err)
             }
         },
         |&value| {
@@ -1600,39 +1615,49 @@ impl DcStaticSyncState {
         samples: &[DcDiffSample],
         err_context: impl Fn(usize, &ethercrab::error::Error) -> String,
     ) -> bool {
-        let mut max_deviation: u32 = 0;
-        let mut sampled_devices: usize = 0;
-        let mut had_read_error = false;
+        let mut stats = DcWindowStats {
+            max_deviation: 0,
+            sampled_devices: 0,
+            had_read_error: false,
+        };
 
         for sample in samples {
-            match classify_dc_diff_read(&sample.reading) {
-                DcDiffRead::Sample(diff) => {
-                    let Some(avg) = self.averages.get_mut(sample.index) else {
-                        continue;
-                    };
-                    sampled_devices += 1;
-                    let ema_next = avg.next(diff as f64);
-                    max_deviation = max_deviation.max(ema_next.abs() as u32);
-                }
-                DcDiffRead::Unsupported => {}
-                DcDiffRead::TransportError => {
-                    had_read_error = true;
-                    if let Err(err) = &sample.reading {
-                        self.last_error = Some(err_context(sample.index, err));
-                    }
-                }
+            self.record_sample(sample, &mut stats, &err_context);
+        }
+
+        if stats.had_read_error {
+            return false;
+        }
+        self.valid_samples = self.valid_samples.saturating_add(1);
+        self.last_max_deviation = Some(stats.max_deviation);
+        self.last_error = None;
+        self.valid_samples >= DC_STATIC_SYNC_MIN_SAMPLES
+            && (stats.sampled_devices == 0 || stats.max_deviation < 300)
+    }
+
+    fn record_sample(
+        &mut self,
+        sample: &DcDiffSample,
+        stats: &mut DcWindowStats,
+        err_context: &impl Fn(usize, &ethercrab::error::Error) -> String,
+    ) {
+        match classify_dc_diff_read(&sample.reading) {
+            DcDiffRead::Sample(diff) => self.record_ema_diff(sample.index, diff, stats),
+            DcDiffRead::Unsupported => {}
+            DcDiffRead::TransportError(err) => {
+                stats.had_read_error = true;
+                self.last_error = Some(err_context(sample.index, err));
             }
         }
+    }
 
-        if !had_read_error {
-            self.valid_samples = self.valid_samples.saturating_add(1);
-            self.last_max_deviation = Some(max_deviation);
-            self.last_error = None;
-            return self.valid_samples >= DC_STATIC_SYNC_MIN_SAMPLES
-                && (sampled_devices == 0 || max_deviation < 300);
-        }
-
-        false
+    fn record_ema_diff(&mut self, index: usize, diff: i32, stats: &mut DcWindowStats) {
+        let Some(avg) = self.averages.get_mut(index) else {
+            return;
+        };
+        stats.sampled_devices += 1;
+        let ema_next = avg.next(diff as f64);
+        stats.max_deviation = stats.max_deviation.max(ema_next.abs() as u32);
     }
 }
 
@@ -1679,7 +1704,7 @@ mod tests {
     }
 
     #[test]
-    fn compute_dc_frame_period_handles_zero_dc_system_time_without_underflow() {
+    fn compute_dc_frame_period_handles_zero_high_bit_and_invalid_cycle_times() {
         let mut state = DcFramePiState::default();
         let cycle_time_ns = 1_000_000;
 
@@ -1689,10 +1714,42 @@ mod tests {
         assert_eq!(state.delta, 0);
         assert_eq!(state.error, 0);
 
-        // Normal positive and negative offsets around the 50% sync offset still steer PI cleanly.
         let late_period = compute_dc_frame_period_ns(10_000_700_000, &mut state, cycle_time_ns);
         assert!(late_period < 1_000_000);
         assert_eq!(state.delta, 200_000);
+
+        // High-bit DC timestamps must reduce modulo in u64 without sign flip across bit 63.
+        let mut high_state = DcFramePiState::default();
+        let max_period = compute_dc_frame_period_ns(u64::MAX, &mut high_state, cycle_time_ns);
+        assert_eq!(high_state.delta, 51_615);
+        assert!((-500_000..=500_000).contains(&high_state.delta));
+        assert!(max_period < 1_000_000);
+
+        let mut boundary_state = DcFramePiState::default();
+        let _ =
+            compute_dc_frame_period_ns(0x8000_0000_0007_a11f, &mut boundary_state, cycle_time_ns);
+        assert_eq!(boundary_state.delta, -224_193);
+        let _ =
+            compute_dc_frame_period_ns(0x8000_0000_0007_a120, &mut boundary_state, cycle_time_ns);
+        assert_eq!(boundary_state.delta, -224_192);
+
+        // Non-positive cycle times return 0 without div-by-zero or clamp panics.
+        for bad_cycle in [0, -1, -1_000_000, i64::MIN] {
+            let mut bad_state = DcFramePiState::default();
+            assert_eq!(
+                compute_dc_frame_period_ns(1_000_000, &mut bad_state, bad_cycle),
+                0
+            );
+        }
+
+        // Large positive cycle times saturate integral and period addition without overflow panics.
+        for large_cycle in [i64::MAX / 2 + 1000, i64::MAX] {
+            let mut large_state = DcFramePiState::default();
+            for _ in 0..10 {
+                let period = compute_dc_frame_period_ns(u64::MAX, &mut large_state, large_cycle);
+                assert!(period <= i64::MAX as u64);
+            }
+        }
     }
 
     #[test]
