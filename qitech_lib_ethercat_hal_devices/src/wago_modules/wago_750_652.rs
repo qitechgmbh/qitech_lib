@@ -12,6 +12,7 @@ pub struct Wago750_652 {
     tx_bit_offset: usize,
     rx_bit_offset: usize,
     started_init: bool,
+    init_complete: bool,
     pub rx_pdo: Wago750_652RxPdo,
     pub tx_pdo: Wago750_652TxPdo,
     has_messages_last_toggle: bool,
@@ -200,6 +201,7 @@ impl NewEthercatDevice for Wago750_652 {
             rx_pdo: Wago750_652RxPdo::default(),
             tx_pdo: Wago750_652TxPdo::default(),
             started_init: false,
+            init_complete: false,
             has_messages_last_toggle: false,
         }
     }
@@ -261,6 +263,9 @@ impl SerialInterfaceDevice for Wago750_652 {
     }
 
     fn serial_interface_has_messages(&mut self, _port: usize) -> bool {
+        if !self.init_complete {
+            return false;
+        }
         return self.tx_pdo.status.receive_request != self.has_messages_last_toggle;
     }
 
@@ -284,12 +289,14 @@ impl SerialInterfaceDevice for Wago750_652 {
     fn serial_interface_initialize(&mut self, _port: usize) -> bool {
         if !self.rx_pdo.control.init_request && !self.tx_pdo.status.init_ack && !self.started_init {
             self.rx_pdo.control.init_request = true;
+            self.rx_pdo.control.output_length = 0;
             self.started_init = true;
             return false;
         }
 
         if self.rx_pdo.control.init_request && self.tx_pdo.status.init_ack {
             self.rx_pdo.control.init_request = false;
+            self.rx_pdo.control.output_length = 0;
             return false;
         }
 
@@ -298,10 +305,22 @@ impl SerialInterfaceDevice for Wago750_652 {
         }
 
         if !self.rx_pdo.control.init_request && !self.tx_pdo.status.init_ack && self.started_init {
-            self.has_messages_last_toggle = self.tx_pdo.status.receive_request;
+            if !self.init_complete {
+                self.rx_pdo.control.transmit_request = self.tx_pdo.status.transmit_ack;
+                self.rx_pdo.control.receive_ack = self.tx_pdo.status.receive_request;
+                self.has_messages_last_toggle = self.tx_pdo.status.receive_request;
+                self.init_complete = true;
+            }
             return true;
         }
         false
+    }
+
+    fn serial_interface_reset_init(&mut self, _port: usize) {
+        self.started_init = false;
+        self.init_complete = false;
+        self.rx_pdo.control.init_request = false;
+        self.rx_pdo.control.output_length = 0;
     }
 }
 
@@ -313,5 +332,73 @@ impl IdentifiedDevice for Wago750_652 {
             product: 106043250,
             revisions: &[0],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bitvec::prelude::*;
+
+    const TA: u8 = 1 << 0;
+    const RR: u8 = 1 << 1;
+    const INIT_ACK: u8 = 1 << 2;
+    const TR: u8 = 1 << 0;
+    const RA: u8 = 1 << 1;
+    const INIT_REQ: u8 = 1 << 2;
+
+    fn feed_tx_pdo(dev: &mut Wago750_652, status_flags: u8, data: &[u8]) {
+        let mut raw = [0u8; 24];
+        let len = data.len() as u8;
+        raw[0] = (status_flags & 0b111) | ((len & 0b111) << 3);
+        raw[1] = (len >> 3) & 0b111;
+        raw[2..2 + data.len()].copy_from_slice(data);
+        dev.input(raw.view_bits::<Lsb0>())
+            .expect("Wago750_652 input");
+    }
+
+    fn read_rx_pdo(dev: &Wago750_652) -> [u8; 24] {
+        let mut raw = [0u8; 24];
+        dev.output(raw.view_bits_mut::<Lsb0>())
+            .expect("Wago750_652 output");
+        raw
+    }
+
+    fn complete_handshake(dev: &mut Wago750_652, status_flags: u8, data: &[u8]) {
+        feed_tx_pdo(dev, status_flags, data);
+        assert!(!dev.serial_interface_initialize(0));
+        assert_eq!(read_rx_pdo(dev)[0] & INIT_REQ, INIT_REQ);
+        feed_tx_pdo(dev, status_flags | INIT_ACK, data);
+        assert!(!dev.serial_interface_initialize(0));
+        assert_eq!(read_rx_pdo(dev)[0] & INIT_REQ, 0);
+        feed_tx_pdo(dev, status_flags, data);
+        assert!(dev.serial_interface_initialize(0));
+    }
+
+    #[test]
+    fn reset_init_gates_unread_rx_and_aligns_toggles_on_raw_pdos() {
+        let mut dev = Wago750_652::new();
+        complete_handshake(&mut dev, 0, &[]);
+
+        // Leave an unread RX frame pending before reset.
+        feed_tx_pdo(&mut dev, TA | RR, &[9, 8, 7]);
+        assert!(dev.serial_interface_has_messages(0));
+
+        dev.serial_interface_reset_init(0);
+        assert!(!dev.serial_interface_has_messages(0));
+        assert_eq!(dev.serial_interface_read_message(0), None);
+
+        // Complete re-init with asymmetric terminal toggles (TA=1, RR=0).
+        complete_handshake(&mut dev, TA, &[]);
+        assert_eq!(read_rx_pdo(&dev)[0] & (TR | RA), TR);
+        assert!(!dev.serial_interface_has_messages(0));
+        assert!(dev.serial_interface_write_message(0, Vec::new()).unwrap());
+
+        // In-flight TX toggle is not clobbered by a repeated initialize() call.
+        assert!(dev.serial_interface_write_message(0, vec![0x55]).unwrap());
+        assert_eq!(read_rx_pdo(&dev)[0] & TR, 0);
+        assert!(dev.serial_interface_initialize(0));
+        assert_eq!(read_rx_pdo(&dev)[0] & TR, 0);
+        assert!(!dev.serial_interface_write_message(0, Vec::new()).unwrap());
     }
 }

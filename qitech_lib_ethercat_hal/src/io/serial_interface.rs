@@ -11,6 +11,15 @@ pub trait SerialInterfaceDevice {
     fn get_serial_encoding(&self, port: usize) -> Option<SerialEncoding>;
     fn get_baudrate(&self, port: usize) -> Option<u32>;
     fn serial_interface_initialize(&mut self, port: usize) -> bool;
+    /// Resets initialization state so subsequent [`Self::serial_interface_initialize`] calls
+    /// execute a fresh hardware initialization (`init_request` `0 -> 1 -> 0`) handshake.
+    ///
+    /// Discards any in-flight TX/RX transfer state and must be called from the same cyclic
+    /// context as PDO `input()`/`output()`. Callers must poll [`Self::serial_interface_initialize`]
+    /// until it returns `true`: `serial_interface_has_messages` / `serial_interface_read_message`
+    /// suppress reads until initialization completes, and writes issued mid-handshake are
+    /// discarded when toggles re-align.
+    fn serial_interface_reset_init(&mut self, port: usize);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
