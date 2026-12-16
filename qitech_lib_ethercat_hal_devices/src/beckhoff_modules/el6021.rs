@@ -597,6 +597,17 @@ impl SerialInterfaceDevice for EL6021 {
 
         false
     }
+
+    fn serial_interface_reset_init(&mut self, _port: usize) {
+        self.initialized = false;
+        self.has_messages_last_toggle = false;
+        if let Some(rxpdo) = &mut self.rxpdo.com_rx_pdo_map_22_byte {
+            rxpdo.control.init_request = false;
+            rxpdo.control.transmit_request = false;
+            rxpdo.control.received_acepted = false;
+            rxpdo.length = 0;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -657,6 +668,68 @@ mod tests {
                 (i + 1) as u8
             );
         }
+    }
+
+    #[test]
+    fn serial_interface_reset_init_clears_dirty_toggles_and_forces_hardware_rehandshake() {
+        let mut dev = EL6021::new();
+        fn rx_pdo(d: &EL6021) -> &Standard22ByteMdp600Output {
+            d.rxpdo
+                .com_rx_pdo_map_22_byte
+                .as_ref()
+                .expect("default EL6021 config populates 22-byte RxPDO")
+        }
+        let set_status = |d: &mut EL6021, init_accepted: bool, receive_request: bool| {
+            let status = &mut d
+                .txpdo
+                .com_tx_pdo_map_22_byte
+                .as_mut()
+                .expect("default EL6021 config populates 22-byte TxPDO")
+                .status;
+            status.init_accepted = init_accepted;
+            status.receive_request = receive_request;
+        };
+
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(rx_pdo(&dev).control.init_request);
+        set_status(&mut dev, true, false);
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(!rx_pdo(&dev).control.init_request);
+        set_status(&mut dev, false, false);
+        assert!(dev.serial_interface_initialize(0));
+
+        // Simulate dirty prior TX/RX toggle state before a stall-triggered hardware re-init.
+        {
+            let rx = dev
+                .rxpdo
+                .com_rx_pdo_map_22_byte
+                .as_mut()
+                .expect("default EL6021 config populates 22-byte RxPDO");
+            rx.control.transmit_request = true;
+            rx.control.received_acepted = true;
+            rx.length = 12;
+        }
+        dev.has_messages_last_toggle = true;
+
+        dev.serial_interface_reset_init(0);
+        assert!(!rx_pdo(&dev).control.init_request);
+        assert!(!rx_pdo(&dev).control.transmit_request);
+        assert!(!rx_pdo(&dev).control.received_acepted);
+        assert_eq!(rx_pdo(&dev).length, 0);
+        assert!(!dev.has_messages_last_toggle);
+
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(rx_pdo(&dev).control.init_request);
+        set_status(&mut dev, true, false);
+        assert!(!dev.serial_interface_initialize(0));
+        assert!(!rx_pdo(&dev).control.init_request);
+        set_status(&mut dev, false, true);
+        assert!(dev.serial_interface_initialize(0));
+        assert!(dev.has_messages_last_toggle);
+        assert!(
+            dev.serial_interface_write_message(0, Vec::new())
+                .expect("empty write checks TX-ready toggle match")
+        );
     }
 }
 

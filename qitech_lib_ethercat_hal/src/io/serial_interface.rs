@@ -11,6 +11,9 @@ pub trait SerialInterfaceDevice {
     fn get_serial_encoding(&self, port: usize) -> Option<SerialEncoding>;
     fn get_baudrate(&self, port: usize) -> Option<u32>;
     fn serial_interface_initialize(&mut self, port: usize) -> bool;
+    /// Resets any cached initialization state so the next `serial_interface_initialize`
+    /// call executes a fresh hardware initialization handshake.
+    fn serial_interface_reset_init(&mut self, _port: usize) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
