@@ -10,6 +10,8 @@ pub(crate) mod ethercrab_impl;
 pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
+mod op_cycle;
+pub mod op_recovery;
 pub mod pdo;
 pub mod sdo;
 pub mod shared_config;
@@ -17,10 +19,15 @@ pub mod shared_config;
 use al_diagnostics::{TransitionLog, TransitionReport};
 pub use error::{ChannelError, DeviceError, Error, EthercatErr, InterfaceError, PdoError};
 use ethercrab::PduStorage;
+pub use op_recovery::OpRecoveryConfig;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
@@ -38,11 +45,13 @@ pub use qitech_lib_ethercat_hal_derive::{EthercatDevice, PdoObject, RxPdo, TxPdo
 pub enum OpCycleFailure {
     /// `tx_rx` returned an error
     TxRx(ethercrab::error::Error),
+    /// `tx_rx` succeeded after one or more internal PDU retries (`elapsed >= pdu_timeout`).
+    RescuedRetry,
     /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
     TxRxThreadExited(String),
 }
 
-/// Sent to the client for every failed `tx_rx` in OP.
+/// Sent to the client for every failed or retry-rescued `tx_rx` in OP.
 #[derive(Debug, Clone)]
 pub struct OpCycleError {
     /// Value of the cycle counter when the failure happened
@@ -50,8 +59,14 @@ pub struct OpCycleError {
     pub failure: OpCycleFailure,
     /// Failures in a row, including this one. Reset by the next successful cycle.
     pub consecutive_failures: u32,
+    /// Wall-clock duration since the start of the current consecutive failure streak.
+    pub failure_duration: Duration,
     /// The controller stops after sending this error
     pub fatal: bool,
+    /// Internal PDU retries rescued within a cycle that still returned `Ok` (`0` for hard failures).
+    pub rescued_retries: u32,
+    /// `true` when `/sys/class/net/<iface>/carrier` reported link-down for this cycle.
+    pub carrier_down: bool,
 }
 
 // A global, lazily-initialized Runtime
@@ -73,6 +88,18 @@ pub const MAX_SUBDEVICES: usize = 32;
 pub const MAX_PDU_DATA: usize = PduStorage::element_size(512);
 pub const MAX_FRAMES: usize = 32;
 pub const PDI_LEN: usize = 1024;
+pub const BASE_SUBDEVICE_ADDRESS: u16 = 0x1000;
+
+pub(crate) fn subdevice_op_bit(device_address: u16) -> Option<u32> {
+    const { assert!(MAX_SUBDEVICES <= 32) };
+    let idx = usize::from(device_address.checked_sub(BASE_SUBDEVICE_ADDRESS)?);
+    (idx < MAX_SUBDEVICES).then(|| 1u32 << idx)
+}
+
+/// Checks whether `device_address` is operational in a snapshot read via `subdevice_op_mask`.
+pub fn is_subdevice_operational_in_mask(mask: u32, device_address: u16) -> bool {
+    subdevice_op_bit(device_address).is_some_and(|bit| (mask & bit) != 0)
+}
 
 static PDU_STORAGE: PduStorage<MAX_FRAMES, MAX_PDU_DATA> = PduStorage::new();
 pub struct EtherCATController<C, P>
@@ -88,6 +115,7 @@ where
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     state: Arc<AtomicU8>,
     all_subdevices_operational: Arc<AtomicBool>,
+    subdevice_op_mask: Arc<AtomicU32>,
     inputs_ready: Arc<AtomicBool>,
     dc_system_time_ns: Arc<AtomicU64>,
     current_config: MasterConfiguration,
@@ -100,6 +128,14 @@ where
     transition_log: TransitionLog,
     /// Reports failed `tx_rx` cycles in OP to the application
     op_error_tx: Sender<OpCycleError>,
+    /// Elapsed failure duration before cached OP masks are cleared to stale
+    op_mask_stale_threshold: Duration,
+    /// Subdevices with explicit PreOp `set_sync_manager_watchdog` overrides
+    explicit_watchdog_addresses: Vec<u16>,
+    /// Active SyncManager watchdogs tracked for SafeOp `0x001F` fallback and stale threshold
+    configured_watchdogs: Vec<ethercrab_impl::ConfiguredWatchdog>,
+    /// Whether all subdevices on the bus were inspected for SyncManager watchdogs
+    watchdog_bus_coverage: ethercrab_impl::WatchdogBusCoverage,
     /// Set once the TX/RX thread is spawned on the transition out of Init
     tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     input_producer: P,
@@ -125,6 +161,7 @@ where
         state: Arc<AtomicU8>,
         subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
         all_subdevices_operational: Arc<AtomicBool>,
+        subdevice_op_mask: Arc<AtomicU32>,
         inputs_ready: Arc<AtomicBool>,
         transition_log: TransitionLog,
         op_error_tx: Sender<OpCycleError>,
@@ -142,11 +179,16 @@ where
             diagnostic_channel,
             transition_log,
             op_error_tx,
+            op_mask_stale_threshold: op_cycle::OP_MASK_STALE_THRESHOLD,
+            explicit_watchdog_addresses: Vec::new(),
+            configured_watchdogs: Vec::new(),
+            watchdog_bus_coverage: ethercrab_impl::WatchdogBusCoverage::Partial,
             tx_rx_thread: None,
             input_producer: input,
             output_consumer: output,
             current_config: config,
             all_subdevices_operational,
+            subdevice_op_mask,
             dc_system_time_ns,
             inputs_ready,
         }
@@ -271,6 +313,7 @@ where
     state: Arc<AtomicU8>,
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     all_op: Arc<AtomicBool>,
+    subdevice_op_mask: Arc<AtomicU32>,
     dc_sys_time: Arc<AtomicU64>,
     inputs_ready: Arc<AtomicBool>,
     transition_log: TransitionLog,
@@ -289,6 +332,14 @@ where
 
     pub fn check_all_op(&self) -> bool {
         self.all_op.load(Relaxed)
+    }
+
+    pub fn subdevice_op_mask(&self) -> u32 {
+        self.subdevice_op_mask.load(Relaxed)
+    }
+
+    pub fn is_subdevice_operational(&self, device_address: u16) -> bool {
+        is_subdevice_operational_in_mask(self.subdevice_op_mask(), device_address)
     }
 
     pub fn get_dc_sys_time_ns(&self) -> u64 {
@@ -312,7 +363,7 @@ where
     }
 
     pub fn get_current_cycle(&self) -> u64 {
-        self.cycle.load(Relaxed)
+        self.cycle.load(Ordering::Acquire)
     }
 
     pub fn get_cycle_time_us(&self) -> u64 {
@@ -401,6 +452,14 @@ where
 
     pub fn check_all_op(&self) -> bool {
         self.app_handle.check_all_op()
+    }
+
+    pub fn subdevice_op_mask(&self) -> u32 {
+        self.app_handle.subdevice_op_mask()
+    }
+
+    pub fn is_subdevice_operational(&self, device_address: u16) -> bool {
+        self.app_handle.is_subdevice_operational(device_address)
     }
 
     /// Next `tx_rx` failure reported by the controller in OP, if any. Doesn't block.
@@ -492,6 +551,15 @@ where
         sync1_period: Duration,
     ) -> Result<(), ChannelError> {
         self.channel.enable_dc_sync01(device_address, sync1_period)
+    }
+
+    pub fn set_sync_manager_watchdog(
+        &self,
+        device_address: u16,
+        duration: Duration,
+    ) -> Result<(), ChannelError> {
+        self.channel
+            .set_sync_manager_watchdog(device_address, duration)
     }
 
     pub fn configure_oversampling(
@@ -717,6 +785,7 @@ pub enum ChannelResponse {
     BulkSdoWriteResponse(Vec<(SdoIndex, ChannelError)>),
     EnableDCSync0Response(Result<(), ChannelError>),
     EnableDCSync01Response(Result<(), ChannelError>),
+    SetSyncManagerWatchdogResponse(Result<(), ChannelError>),
     ConfigureOversamplingResponse(Result<(), ChannelError>),
 }
 
@@ -730,6 +799,7 @@ pub enum ChannelRequests {
     EnableDCSync0(usize),
     Shutdown(),
     EnableDCSync01(usize, Duration),
+    SetSyncManagerWatchdog(u16, Duration),
     ConfigureOversampling(usize, Vec<(u16, u16)>),
     EepromRead {
         device_address: u16,
@@ -882,6 +952,19 @@ pub struct MasterConfiguration {
     /// frame slot) tolerated in OP. The next one stops the controller. Any other error, and
     /// the TX/RX thread stopping, stop it immediately.
     pub max_consecutive_tx_rx_failures: u32,
+    /// Optional wall-clock duration cap for consecutive transient `tx_rx` failures in OP.
+    /// When set, a failure streak aborts once `failure_duration >= max_consecutive_failure_duration`
+    /// (in addition to the `max_consecutive_tx_rx_failures` count cap).
+    pub max_consecutive_failure_duration: Option<Duration>,
+    /// Global EtherCrab PDU timeout used for cyclic and non-cyclic exchanges.
+    pub pdu_timeout: Duration,
+    /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
+    pub op_recovery: OpRecoveryConfig,
+    /// Optional default SyncManager watchdog (`0x0420`) applied to subdevices before `SafeOp`.
+    /// Defaults to `None`, leaving each subdevice at its factory watchdog unless configured.
+    /// Subdevices that reject the raised value with AL status `0x001F` automatically revert to
+    /// their previously read factory register value.
+    pub default_sync_manager_watchdog: Option<Duration>,
 }
 
 impl Default for MasterConfiguration {
@@ -894,6 +977,10 @@ impl Default for MasterConfiguration {
             wkc_mismatch_threshold: 5,
             op_ramp_grace_cycles: 10000,
             max_consecutive_tx_rx_failures: 5,
+            max_consecutive_failure_duration: None,
+            pdu_timeout: Duration::from_millis(25),
+            op_recovery: OpRecoveryConfig::default(),
+            default_sync_manager_watchdog: None,
         }
     }
 }
@@ -917,6 +1004,7 @@ pub fn init_ethercat(
     let subdevice_count: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let state: Arc<AtomicU8> = Arc::new(AtomicU8::new(EtherCATState::NoInterface.into()));
     let all_op: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let subdevice_op_mask: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
     let dc_sys_time: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>> =
         Arc::new(Mutex::new([MetaSubdevice::default(); MAX_SUBDEVICES]));
@@ -944,6 +1032,7 @@ pub fn init_ethercat(
             state.clone(),
             subdevices.clone(),
             all_op.clone(),
+            subdevice_op_mask.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
             op_error_tx.clone(),
@@ -964,6 +1053,7 @@ pub fn init_ethercat(
             state.clone(),
             subdevices.clone(),
             all_op.clone(),
+            subdevice_op_mask.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
             op_error_tx.clone(),
@@ -980,6 +1070,7 @@ pub fn init_ethercat(
         state,
         subdevices,
         all_op,
+        subdevice_op_mask,
         dc_sys_time,
         inputs_ready,
         transition_log,

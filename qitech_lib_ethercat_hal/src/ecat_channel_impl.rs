@@ -292,6 +292,28 @@ impl EtherCATThreadChannel {
         }
     }
 
+    /// Configures a subdevice's SyncManager process-data watchdog (`0x0420`) in `PreOp`.
+    pub fn set_sync_manager_watchdog(
+        &self,
+        device_address: u16,
+        duration: Duration,
+    ) -> Result<(), ChannelError> {
+        let (tx, rx) = std::sync::mpsc::channel::<ChannelResponse>();
+        let req = ChannelRequest {
+            channel_request: crate::ChannelRequests::SetSyncManagerWatchdog(
+                device_address,
+                duration,
+            ),
+            response_channel: EtherCATThreadResponseChannel(tx),
+        };
+        self.0.send(req).map_err(|_| ChannelError::Disconnected)?;
+        let response = recv(&rx, Duration::from_millis(500))?;
+        match response {
+            ChannelResponse::SetSyncManagerWatchdogResponse(result) => result,
+            _ => Err(ChannelError::UnexpectedResponse),
+        }
+    }
+
     pub fn configure_oversampling(
         &self,
         device_address: u16,

@@ -83,6 +83,11 @@ pub trait StepperVelocityEL70x1Device: EthercatDevice {
     fn get_port_count(&self) -> usize;
     fn is_enabled(&self, port: usize) -> bool;
 
+    /// Returns whether the backing EtherCAT subdevice is currently in `OP`.
+    fn is_bus_operational(&self) -> bool {
+        crate::device::EthercatDeviceProcessing::is_bus_operational(self)
+    }
+
     fn set_enabled(&mut self, port: usize, enabled: bool) {
         let mut output = self.get_output(port).unwrap();
         output.enable = enabled;
