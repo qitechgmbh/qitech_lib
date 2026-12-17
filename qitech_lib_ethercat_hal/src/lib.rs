@@ -22,12 +22,8 @@ use ethercrab::PduStorage;
 pub use op_recovery::OpRecoveryConfig;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU8;
-use std::sync::atomic::AtomicU32;
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
@@ -130,8 +126,6 @@ where
     op_error_tx: Sender<OpCycleError>,
     /// Elapsed failure duration before cached OP masks are cleared to stale
     op_mask_stale_threshold: Duration,
-    /// Subdevices with explicit PreOp `set_sync_manager_watchdog` overrides
-    explicit_watchdog_addresses: Vec<u16>,
     /// Active SyncManager watchdogs tracked for SafeOp `0x001F` fallback and stale threshold
     configured_watchdogs: Vec<ethercrab_impl::ConfiguredWatchdog>,
     /// Whether all subdevices on the bus were inspected for SyncManager watchdogs
@@ -180,7 +174,6 @@ where
             transition_log,
             op_error_tx,
             op_mask_stale_threshold: op_cycle::OP_MASK_STALE_THRESHOLD,
-            explicit_watchdog_addresses: Vec::new(),
             configured_watchdogs: Vec::new(),
             watchdog_bus_coverage: ethercrab_impl::WatchdogBusCoverage::Partial,
             tx_rx_thread: None,
@@ -553,15 +546,6 @@ where
         self.channel.enable_dc_sync01(device_address, sync1_period)
     }
 
-    pub fn set_sync_manager_watchdog(
-        &self,
-        device_address: u16,
-        duration: Duration,
-    ) -> Result<(), ChannelError> {
-        self.channel
-            .set_sync_manager_watchdog(device_address, duration)
-    }
-
     pub fn configure_oversampling(
         &self,
         device_address: u16,
@@ -785,7 +769,6 @@ pub enum ChannelResponse {
     BulkSdoWriteResponse(Vec<(SdoIndex, ChannelError)>),
     EnableDCSync0Response(Result<(), ChannelError>),
     EnableDCSync01Response(Result<(), ChannelError>),
-    SetSyncManagerWatchdogResponse(Result<(), ChannelError>),
     ConfigureOversamplingResponse(Result<(), ChannelError>),
 }
 
@@ -799,7 +782,6 @@ pub enum ChannelRequests {
     EnableDCSync0(usize),
     Shutdown(),
     EnableDCSync01(usize, Duration),
-    SetSyncManagerWatchdog(u16, Duration),
     ConfigureOversampling(usize, Vec<(u16, u16)>),
     EepromRead {
         device_address: u16,

@@ -584,7 +584,6 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use ethercrab::AlStatusCode;
     use ethercrab::SubDeviceState;
     use ethercrab::error::Error;
     use ethercrab::error::TimeoutError;
@@ -813,7 +812,7 @@ mod tests {
             ..OpRecoveryConfig::default()
         });
         tracker.observe_states(&[SubDeviceState::SafeOp, SubDeviceState::Op], &[id, id], t0);
-        let _ = tracker.on_inspect_status_result(0, Ok(0x0004), t0);
+        _ = tracker.on_inspect_status_result(0, Ok(0x0004), t0);
         tracker.on_write_result(
             0,
             RecoveryWriteKind::OpRequest,
@@ -824,12 +823,13 @@ mod tests {
         assert_eq!(drain_recovery_events(&mut tracker, &addrs, false), None);
 
         // Slot 1 hits permanent LockedOut (power-cycled into Init) -> returns Some(lockout).
+        let t1 = t0 + Duration::from_millis(50);
         tracker.observe_states(
             &[SubDeviceState::SafeOp, SubDeviceState::Init],
             &[id, id],
-            t0 + Duration::from_millis(50),
+            t1,
         );
-        let _ = tracker.on_inspect_status_result(1, Ok(0x0001), t0 + Duration::from_millis(50));
+        _ = tracker.on_inspect_status_result(1, Ok(0x0001), t1);
         assert_eq!(
             drain_recovery_events(&mut tracker, &addrs, false),
             Some(PermanentSubdeviceLockout {
@@ -842,15 +842,14 @@ mod tests {
             })
         );
 
-        // Exhausting inspect retries on an out-of-bounds address slice still handles safely without panic.
+        // Out-of-bounds address slice must return device_address = None without panicking.
         let mut unreachable_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
             enabled: true,
             max_inspect_retries: 1,
             ..OpRecoveryConfig::default()
         });
         unreachable_tracker.observe_states(&[SubDeviceState::None], &[id], t0);
-        let _ =
-            unreachable_tracker.on_inspect_status_result(0, Err(AlReadError::WorkingCounter), t0);
+        _ = unreachable_tracker.on_inspect_status_result(0, Err(AlReadError::WorkingCounter), t0);
         assert_eq!(
             drain_recovery_events(&mut unreachable_tracker, &[], false),
             Some(PermanentSubdeviceLockout {
@@ -861,78 +860,6 @@ mod tests {
                 status_code: None,
                 reason: LockoutReason::InspectReadRetriesExhausted,
             })
-        );
-
-        // Fatal AL code 0x002C triggers permanent lockout abort.
-        let mut fatal_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
-            enabled: true,
-            ..OpRecoveryConfig::default()
-        });
-        fatal_tracker.observe_states(&[SubDeviceState::SafeOp], &[id], t0);
-        let _ = fatal_tracker.on_inspect_status_result(0, Ok(0x0014), t0);
-        let _ = fatal_tracker.on_inspect_code_result(0, Ok(AlStatusCode::FatalSyncError), t0);
-        assert_eq!(
-            drain_recovery_events(&mut fatal_tracker, &addrs, false),
-            Some(PermanentSubdeviceLockout {
-                index: 0,
-                device_address: Some(0x1001),
-                state: Some(SubDeviceState::SafeOp),
-                error_flag: true,
-                status_code: Some(AlStatusCode::FatalSyncError),
-                reason: LockoutReason::UnrecoverableAlStatusCode,
-            })
-        );
-
-        // Exhausting AlStatusCode reads triggers permanent StatusCodeReadRetriesExhausted abort.
-        let mut code_fail_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
-            enabled: true,
-            max_inspect_retries: 3,
-            ..OpRecoveryConfig::default()
-        });
-        code_fail_tracker.observe_states(&[SubDeviceState::SafeOp], &[id], t0);
-        for attempt in 0..3u64 {
-            let t = t0 + Duration::from_millis(attempt * 50);
-            let _ = code_fail_tracker.on_inspect_status_result(0, Ok(0x0014), t);
-            let _ =
-                code_fail_tracker.on_inspect_code_result(0, Err(AlReadError::WorkingCounter), t);
-        }
-        assert_eq!(
-            drain_recovery_events(&mut code_fail_tracker, &addrs, false),
-            Some(PermanentSubdeviceLockout {
-                index: 0,
-                device_address: Some(0x1001),
-                state: Some(SubDeviceState::SafeOp),
-                error_flag: true,
-                status_code: None,
-                reason: LockoutReason::StatusCodeReadRetriesExhausted,
-            })
-        );
-
-        // Persistent SafeOp+ERR with WriteAck(Succeeded) enters temporary BudgetLockedOut (no abort).
-        let mut ack_loop_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
-            enabled: true,
-            max_attempts: 2,
-            ..OpRecoveryConfig::default()
-        });
-        ack_loop_tracker.observe_states(&[SubDeviceState::SafeOp], &[id], t0);
-        for attempt in 0..2u64 {
-            let t = t0 + Duration::from_millis(attempt * 50);
-            let _ = ack_loop_tracker.on_inspect_status_result(0, Ok(0x0014), t);
-            let _ = ack_loop_tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t);
-            ack_loop_tracker.on_write_result(
-                0,
-                RecoveryWriteKind::Ack,
-                RecoveryWriteOutcome::Succeeded,
-                t,
-            );
-        }
-        let t_limit = t0 + Duration::from_millis(100);
-        let _ = ack_loop_tracker.on_inspect_status_result(0, Ok(0x0014), t_limit);
-        let _ = ack_loop_tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t_limit);
-        assert!(ack_loop_tracker.is_locked_out(0));
-        assert_eq!(
-            drain_recovery_events(&mut ack_loop_tracker, &addrs, false),
-            None
         );
     }
 

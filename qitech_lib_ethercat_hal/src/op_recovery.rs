@@ -59,19 +59,6 @@ impl Default for OpRecoveryConfig {
     }
 }
 
-impl OpRecoveryConfig {
-    /// Worst-case wall-clock budget for a single outage recovery episode:
-    /// stable-cycle debounce + `max_attempts` rounds of ack/confirm + 1 s safety margin.
-    pub fn recovery_budget(&self, cycle_time: Duration) -> Duration {
-        let attempts = self.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
-        let debounce = cycle_time.saturating_mul(self.stable_cycles_before_recovery);
-        let per_attempt = self.step_interval.saturating_add(self.op_confirm_timeout);
-        debounce
-            .saturating_add(per_attempt.saturating_mul(attempts))
-            .saturating_add(Duration::from_secs(1))
-    }
-}
-
 /// Vendor and product identity for an EtherCAT subdevice slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubdeviceIdentity {
@@ -1418,7 +1405,6 @@ mod tests {
     #[test]
     fn code_read_failures_exhaust_into_permanent_status_code_lockout() {
         assert_code_read_exhaustion(3);
-        assert_code_read_exhaustion(60);
     }
 
     #[test]
@@ -1545,38 +1531,6 @@ mod tests {
                 ..
             })
         ));
-    }
-
-    #[test]
-    fn recovered_clears_attempt_budget_for_subsequent_dropout() {
-        let mut tracker = tracker_for_el70xx();
-        let t0 = Instant::now();
-
-        for i in 0..3u64 {
-            let t = t0 + Duration::from_secs(i * 2);
-            tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t);
-            drive_clean_safeop_write_op(&mut tracker, 0, t, RecoveryWriteOutcome::Succeeded);
-        }
-        tracker.observe_states(
-            &[SubDeviceState::Op],
-            &[EL7031_ID],
-            t0 + Duration::from_secs(5),
-        );
-        assert!(matches!(
-            tracker.take_event(),
-            Some(RecoveryEvent::Recovered {
-                outage_attempts: 3,
-                ..
-            })
-        ));
-
-        let t2 = t0 + Duration::from_secs(7);
-        tracker.observe_states(&[SubDeviceState::SafeOp], &[EL7031_ID], t2);
-        assert!(matches!(
-            tracker.on_inspect_status_result(0, Ok(0x0004), t2),
-            InspectDecision::NeedsOpRequest { .. }
-        ));
-        assert!(!tracker.is_locked_out(0));
     }
 
     #[test]

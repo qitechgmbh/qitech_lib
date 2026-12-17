@@ -1,90 +1,48 @@
+use crate::ChannelRequest;
+use crate::EtherCATThreadResponseChannel;
+use crate::EthercatErr;
+use crate::TripleBufProducer;
+use crate::ethercrab_impl::{
+    WatchdogBusCoverage, apply_default_sync_manager_watchdogs, compute_effective_stale_threshold,
+    configure_oversampling, eeprom_read, eeprom_write, enable_dc_sync, enable_dc_sync01,
+    probe_safeop_with_watchdog_fallback, sdo_read, sdo_write,
+};
+use crate::op_cycle::{
+    OpFailureLimits, OpFailureTracker, OpStateAtomics, OpStateSnapshot, PermanentSubdeviceLockout,
+    SubdeviceOpState, compute_rescued_retries, compute_subdevice_op_mask, drain_recovery_events,
+    is_retryable, read_carrier_down, service_op_recovery,
+};
+use crate::op_recovery::{OpRecoveryConfig, OpRecoveryTracker, SubdeviceIdentity};
+use crate::{
+    ChannelRequests, ChannelResponse, Consumer, ETHERCAT_TX_RX_SIZE, EtherCATState, MAX_SUBDEVICES,
+    PDI_LEN, PDU_STORAGE, Producer, al_diagnostics::EtherCATTransition, get_async_runtime,
+    sdo::SdoType, send_response,
+};
+use crate::{EtherCATController, Mailbox, set_current_thread_rt_priority};
+use crate::{MasterTxRxConfig, RtOptimizationConfig};
+use crate::{OpCycleError, OpCycleFailure};
+use ethercrab::std::ethercat_now;
+use ethercrab::subdevice_group::CycleInfo;
+use ethercrab::{
+    MainDevice, MainDeviceConfig, RegisterAddress, RetryBehaviour, SubDeviceGroup, SubDeviceState,
+    Timeouts, TxRxResponse,
+    subdevice_group::{DcConfiguration, HasDc, NoDc, Op, PreOpPdi},
+};
+use libc::{MCL_CURRENT, MCL_FUTURE, mlockall};
+#[cfg(target_os = "linux")]
+use qitech_lib_common::set_irq_affinity;
+use spin_sleep::SpinSleeper;
 use std::any::Any;
-use std::panic::AssertUnwindSafe;
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::atomic::Ordering::Relaxed;
-use std::thread::JoinHandle;
-use std::time::Duration;
-use std::time::Instant;
-
-use ethercrab::MainDevice;
-use ethercrab::MainDeviceConfig;
-use ethercrab::RegisterAddress;
-use ethercrab::RetryBehaviour;
-use ethercrab::SubDeviceGroup;
-use ethercrab::SubDeviceState;
-use ethercrab::Timeouts;
-use ethercrab::TxRxResponse;
-use ethercrab::std::ethercat_now;
-use ethercrab::subdevice_group::CycleInfo;
-use ethercrab::subdevice_group::DcConfiguration;
-use ethercrab::subdevice_group::HasDc;
-use ethercrab::subdevice_group::NoDc;
-use ethercrab::subdevice_group::Op;
-use ethercrab::subdevice_group::PreOpPdi;
-use libc::MCL_CURRENT;
-use libc::MCL_FUTURE;
-use libc::mlockall;
-#[cfg(target_os = "linux")]
-use qitech_lib_common::set_irq_affinity;
-use spin_sleep::SpinSleeper;
-use ta::Next;
-use ta::indicators::ExponentialMovingAverage;
-
-use crate::ChannelRequest;
-use crate::ChannelRequests;
-use crate::ChannelResponse;
-use crate::Consumer;
-use crate::ETHERCAT_TX_RX_SIZE;
-use crate::EtherCATController;
-use crate::EtherCATState;
-use crate::EtherCATThreadResponseChannel;
-use crate::EthercatErr;
-use crate::MAX_SUBDEVICES;
-use crate::Mailbox;
-use crate::MasterTxRxConfig;
-use crate::OpCycleError;
-use crate::OpCycleFailure;
-use crate::PDI_LEN;
-use crate::PDU_STORAGE;
-use crate::Producer;
-use crate::RtOptimizationConfig;
-use crate::TripleBufProducer;
-use crate::al_diagnostics::EtherCATTransition;
-use crate::ethercrab_impl::ConfiguredWatchdog;
-use crate::ethercrab_impl::WatchdogBusCoverage;
-use crate::ethercrab_impl::apply_default_sync_manager_watchdogs;
-use crate::ethercrab_impl::compute_effective_stale_threshold;
-use crate::ethercrab_impl::configure_oversampling;
-use crate::ethercrab_impl::eeprom_read;
-use crate::ethercrab_impl::eeprom_write;
-use crate::ethercrab_impl::enable_dc_sync;
-use crate::ethercrab_impl::enable_dc_sync01;
-use crate::ethercrab_impl::probe_safeop_with_watchdog_fallback;
-use crate::ethercrab_impl::sdo_read;
-use crate::ethercrab_impl::sdo_write;
-use crate::ethercrab_impl::set_sync_manager_watchdog_tracked;
-use crate::get_async_runtime;
-use crate::op_cycle::OpFailureLimits;
-use crate::op_cycle::OpFailureTracker;
-use crate::op_cycle::OpStateAtomics;
-use crate::op_cycle::OpStateSnapshot;
-use crate::op_cycle::PermanentSubdeviceLockout;
-use crate::op_cycle::SubdeviceOpState;
-use crate::op_cycle::compute_rescued_retries;
-use crate::op_cycle::compute_subdevice_op_mask;
-use crate::op_cycle::drain_recovery_events;
-use crate::op_cycle::is_retryable;
-use crate::op_cycle::read_carrier_down;
-use crate::op_cycle::service_op_recovery;
-use crate::op_recovery::OpRecoveryConfig;
-use crate::op_recovery::OpRecoveryTracker;
-use crate::op_recovery::SubdeviceIdentity;
-use crate::sdo::SdoType;
-use crate::send_response;
-use crate::set_current_thread_rt_priority;
+use std::{
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+use ta::{Next, indicators::ExponentialMovingAverage};
 
 type PreopGroup = SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN, ethercrab::DefaultLock>;
 type PreopPdiNoDcGroup =
@@ -92,10 +50,16 @@ type PreopPdiNoDcGroup =
 type PreopPdiDcGroup =
     SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN, ethercrab::DefaultLock, PreOpPdi, HasDc>;
 type OpGroup = SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN, ethercrab::DefaultLock, Op, HasDc>;
-
 enum PreopResult {
     Preop(PreopGroup),
     PreopPdiDc(PreopPdiDcGroup),
+}
+
+#[derive(Default)]
+struct DcFramePiState {
+    integral: i64,
+    error: i64,
+    delta: i64,
 }
 
 struct OpStartupState {
@@ -107,11 +71,6 @@ struct SafeOpWarmupContext<'a, 'dev> {
     maindevice: &'a MainDevice<'dev>,
     spinner: SpinSleeper,
     cycle_time_ns: i64,
-}
-
-struct PreopWatchdogState<'a> {
-    explicit_addresses: &'a mut Vec<u16>,
-    configured: &'a mut Vec<ConfiguredWatchdog>,
 }
 
 struct SubdeviceTable {
@@ -164,194 +123,249 @@ const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 const SAFEOP_DC_WARMUP_CYCLES: u32 = 100;
 const OP_RAMP_RECOVERY_START_CYCLE: u32 = 500;
 
-#[derive(Default)]
-struct DcFramePiState {
-    integral: i64,
-    error: i64,
-    delta: i64,
+fn setup_tx_rx_thread(
+    interface: String,
+    opt: Option<RtOptimizationConfig>,
+    tx_rx_config: MasterTxRxConfig,
+    pdu_timeout: Duration,
+) -> (Option<MainDevice<'static>>, JoinHandle<Result<(), String>>) {
+    let (tx, rx, pdu) = PDU_STORAGE.try_split().expect("can only split once");
+    let pdu_tx = tx;
+    let pdu_rx = rx;
+
+    let tx_rx_thread = std::thread::Builder::new()
+        .name("EthercatTxRxThread".to_owned())
+        .spawn(move || {
+            match opt {
+                Some(opt) => {
+                    let id = core_affinity::CoreId {
+                        id: opt.ethercat_io_thread_core,
+                    };
+                    set_current_thread_rt_priority(opt.ethercat_io_thread_priority as i32);
+                    // Pin to the last core (e.g., Core 3 on a 4-core system)
+                    core_affinity::set_for_current(id);
+                    #[cfg(target_os = "linux")]
+                    if let Some(irq_core) = opt.pin_irq_core {
+                        if let Err(e) = set_irq_affinity(&interface, irq_core as u32) {
+                            tracing::warn!(
+                                "set_irq_affinity failed, performance may be degraded: {e}"
+                            );
+                        }
+                    }
+                }
+                None => (),
+            };
+
+            match tx_rx_config {
+                #[cfg(target_os = "linux")]
+                MasterTxRxConfig::TxRxIoUring => {
+                    ethercrab::std::tx_rx_task_io_uring(&interface, pdu_tx, pdu_rx)
+                        .map(|_| ())
+                        .map_err(|e| format!("TX/RX task (io_uring) failed: {e}"))
+                }
+                // smol::block_on drives the async-io reactor the socket is registered with
+                _ => smol::block_on(async {
+                    let task = ethercrab::std::tx_rx_task(&interface, pdu_tx, pdu_rx)
+                        .map_err(|e| format!("Failed to create TX/RX task: {e}"))?;
+                    task.await
+                        .map(|_| ())
+                        .map_err(|e| format!("TX/RX task failed: {e}"))
+                }),
+            }
+        })
+        .expect("Failed to spawn TX/RX thread");
+
+    let maindevice = Some(MainDevice::new(
+        pdu,
+        Timeouts {
+            state_transition: Duration::from_millis(20000),
+            pdu: pdu_timeout,
+            eeprom: Duration::from_millis(100),
+            wait_loop_delay: Duration::from_millis(0),
+            mailbox_echo: Duration::from_millis(100),
+            mailbox_response: Duration::from_millis(1000),
+        },
+        MainDeviceConfig {
+            // Allow 2 retries (3 attempts total) so single-frame drops or non-RT startup jitter
+            // spikes do not abort transitions; with the 25 ms default pdu_timeout worst-case
+            // lost-frame latency stays at 75 ms (below the 100 ms Beckhoff SM watchdog).
+            retry_behaviour: RetryBehaviour::Count(2),
+            dc_static_sync_iterations: 10_000,
+        },
+    ));
+    return (maindevice, tx_rx_thread);
+}
+
+/// Handle a request in PreOp. Returns the response channel of an accepted request to go to OP,
+/// which is answered once the transition has finished.
+fn handle_channel_requests(
+    msg: ChannelRequest,
+    maindev: &MainDevice<'_>,
+    mut preop_group: &mut SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN, ethercrab::DefaultLock>,
+) -> Option<EtherCATThreadResponseChannel> {
+    match msg.channel_request {
+        ChannelRequests::ChangeState(ether_catstate) => {
+            let res = match ether_catstate {
+                EtherCATState::Op => return Some(msg.response_channel),
+                EtherCATState::NoInterface | EtherCATState::PreOp => Ok(()),
+                to => Err(EthercatErr::InvalidStateChange {
+                    from: EtherCATState::PreOp,
+                    to,
+                }),
+            };
+            send_response(msg.response_channel, ChannelResponse::ChangeState(res));
+            None
+        }
+        // Not yet implemented
+        ChannelRequests::Shutdown() => None,
+        ChannelRequests::SdoWriteRequest(request) => {
+            let res = sdo_write(maindev, preop_group, request);
+            send_response(msg.response_channel, ChannelResponse::SdoWriteResponse(res));
+            None
+        }
+        ChannelRequests::SdoReadRequest(request) => {
+            match request.type_flag {
+                SdoType::BOOL => {
+                    let res = sdo_read::<bool>(maindev, preop_group, request);
+                    send_response(msg.response_channel, ChannelResponse::SdoResponseBool(res));
+                }
+                SdoType::U8 => {
+                    let res = sdo_read::<u8>(maindev, preop_group, request);
+                    send_response(msg.response_channel, ChannelResponse::SdoResponseU8(res));
+                }
+                SdoType::U16 => {
+                    let res = sdo_read::<u16>(maindev, preop_group, request);
+                    send_response(msg.response_channel, ChannelResponse::SdoResponseU16(res));
+                }
+                SdoType::U32 => {
+                    let res = sdo_read::<u32>(maindev, preop_group, request);
+                    send_response(msg.response_channel, ChannelResponse::SdoResponseU32(res));
+                }
+                SdoType::I16 => {
+                    let res = sdo_read::<i16>(maindev, preop_group, request);
+                    send_response(msg.response_channel, ChannelResponse::SdoResponseI16(res));
+                }
+                SdoType::I32 => {
+                    let res = sdo_read::<i32>(maindev, preop_group, request);
+                    send_response(msg.response_channel, ChannelResponse::SdoResponseI32(res));
+                }
+            }
+
+            None
+        }
+        ChannelRequests::EepromRead {
+            device_address,
+            word_address,
+        } => {
+            let res = eeprom_read(maindev, preop_group, device_address, word_address);
+            send_response(
+                msg.response_channel,
+                ChannelResponse::EepromReadResponse(res),
+            );
+            None
+        }
+        ChannelRequests::EepromWrite {
+            device_address,
+            word_address,
+            value,
+        } => {
+            let res = eeprom_write(maindev, preop_group, device_address, word_address, value);
+            send_response(
+                msg.response_channel,
+                ChannelResponse::EepromWriteResponse(res),
+            );
+            None
+        }
+        ChannelRequests::EnableDCSync0(device_address) => {
+            let res = enable_dc_sync(&mut preop_group, maindev, device_address);
+            send_response(
+                msg.response_channel,
+                ChannelResponse::EnableDCSync0Response(res),
+            );
+            None
+        }
+        ChannelRequests::EnableDCSync01(device_address, sync1_period) => {
+            let res = enable_dc_sync01(&mut preop_group, maindev, device_address, sync1_period);
+            send_response(
+                msg.response_channel,
+                ChannelResponse::EnableDCSync01Response(res),
+            );
+            None
+        }
+        ChannelRequests::ConfigureOversampling(device_address, oversampling_settings) => {
+            let res = configure_oversampling(
+                &mut preop_group,
+                maindev,
+                device_address,
+                &oversampling_settings,
+            );
+            send_response(
+                msg.response_channel,
+                ChannelResponse::ConfigureOversamplingResponse(res),
+            );
+            None
+        }
+        ChannelRequests::BulkSdoWrite(sdo_requests) => {
+            let mut failed_writes = vec![];
+            for write in sdo_requests {
+                let sdo_index = write.sdo_index;
+                if let Err(e) = sdo_write(maindev, preop_group, write) {
+                    failed_writes.push((sdo_index, e));
+                }
+            }
+            send_response(
+                msg.response_channel,
+                ChannelResponse::BulkSdoWriteResponse(failed_writes),
+            );
+            None
+        }
+    }
+}
+
+/// The message passed to `panic!`, if it was a string.
+fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        message.to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "non-string panic payload".to_string()
+    }
 }
 
 impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
-    pub fn ethercat_state_machine(&mut self) -> Result<(), EthercatErr> {
-        // Catch panics here instead of installing a global panic hook, which would replace the
-        // application's own. The controller is not touched again after a panic, so it is fine
-        // that its state may be inconsistent.
-        let result = match catch_unwind(AssertUnwindSafe(|| self.run_state_machine())) {
-            Ok(result) => result,
-            Err(payload) => {
-                let message = panic_message(payload.as_ref());
-                tracing::error!("EtherCAT state machine panicked: {message}");
-                self.all_subdevices_operational.store(false, Relaxed);
-                self.subdevice_op_mask.store(0, Relaxed);
-                self.inputs_ready.store(false, Relaxed);
-                self.state.store(EtherCATState::NoInterface.into(), Relaxed);
-                Err(EthercatErr::Panicked(message))
-            }
+    // Why the TX/RX thread stopped, if it has. Joins it, so this returns the reason once.
+    fn take_tx_rx_thread_exit(&mut self) -> Option<String> {
+        if !self.tx_rx_thread.as_ref()?.is_finished() {
+            return None;
+        }
+        let reason = match self.tx_rx_thread.take()?.join() {
+            Ok(Ok(())) => "TX/RX task exited".to_string(),
+            Ok(Err(reason)) => reason,
+            Err(payload) => format!("TX/RX thread panicked: {}", panic_message(payload.as_ref())),
         };
-        if result.is_err() {
-            self.all_subdevices_operational.store(false, Relaxed);
-            self.subdevice_op_mask.store(0, Relaxed);
-            self.inputs_ready.store(false, Relaxed);
-        }
-        // The state machine only returns on failure, so tell a waiting state change why.
-        if let (Err(err), Some(response_channel)) = (&result, self.pending_state_change.take()) {
-            send_response(
-                response_channel,
-                ChannelResponse::ChangeState(Err(err.clone())),
-            );
-        }
-        result
+        Some(reason)
     }
 
-    fn run_state_machine(&mut self) -> Result<(), EthercatErr> {
-        let mut _ethercat_tx_rx_handle: Result<JoinHandle<()>, std::io::Error>;
-        let mut group: Option<PreopGroup> = None;
-        let mut group_preop_pdi_dc: Option<PreopPdiDcGroup> = None;
-        let mut group_op: Option<OpGroup> = None;
-        let mut maindevice: Option<MainDevice> = None;
-        let mut dc_frame_pi_state = DcFramePiState::default();
-        let spinner = SpinSleeper::new(200_000);
-
-        loop {
-            let state: EtherCATState = self.state.load(Relaxed).into();
-
-            match state {
-                EtherCATState::NoInterface => {
-                    if self.interface.is_some() {
-                        self.state.store(EtherCATState::Init.into(), Relaxed);
+    fn apply_op_optimizations(&self) -> Result<(), EthercatErr> {
+        match &self.current_config.realtime_optimizations {
+            Some(opt) => {
+                let id = core_affinity::CoreId {
+                    id: opt.ethercat_loop_thread_core,
+                };
+                set_current_thread_rt_priority(opt.ethercat_loop_thread_priority as i32);
+                core_affinity::set_for_current(id);
+                if opt.lock_memory {
+                    let flags = MCL_CURRENT | MCL_FUTURE;
+                    let result = unsafe { mlockall(flags) };
+                    if result != 0 {
+                        return Err(EthercatErr::MemoryLock(result));
                     }
-                }
-                EtherCATState::Boot => {
-                    // Do Nothing
-                }
-                EtherCATState::Init => {
-                    let msg = match self.rx_channel.try_recv() {
-                        Ok(value) => value,
-                        Err(_) => continue,
-                    };
-
-                    match msg.channel_request {
-                        ChannelRequests::ChangeState(ether_catstate) => match ether_catstate {
-                            EtherCATState::PreOp => (),
-                            to => {
-                                let err = EthercatErr::InvalidStateChange {
-                                    from: EtherCATState::Init,
-                                    to,
-                                };
-                                send_response(
-                                    msg.response_channel,
-                                    ChannelResponse::ChangeState(Err(err)),
-                                );
-                                continue;
-                            }
-                        },
-                        // Not implemented yet
-                        ChannelRequests::Shutdown() => continue,
-                        _ => continue,
-                    }
-
-                    if let Some(interface) = self.interface.clone() {
-                        if let Some(reason) = self.take_tx_rx_thread_exit() {
-                            return Err(EthercatErr::TxRxThreadExited(reason));
-                        }
-                        if maindevice.is_none() {
-                            let tx_rx_thread;
-                            (maindevice, tx_rx_thread) = setup_tx_rx_thread(
-                                interface,
-                                self.current_config.realtime_optimizations.clone(),
-                                self.current_config.tx_rx_config.clone(),
-                                self.current_config.pdu_timeout,
-                            );
-                            self.tx_rx_thread = Some(tx_rx_thread);
-                        }
-                        let rt = get_async_runtime();
-                        let maindev = maindevice
-                            .as_ref()
-                            .expect("maindevice initialized before Init -> PreOp transition");
-
-                        let res = rt.block_on(self.transition(
-                            EtherCATTransition::InitGroup,
-                            maindev,
-                            maindev.init_single_group::<MAX_SUBDEVICES, PDI_LEN>(ethercat_now),
-                        ));
-
-                        group = Some(match res {
-                            Ok(group) => group,
-                            Err(err) => {
-                                self.state.store(EtherCATState::Init.into(), Relaxed);
-                                send_response(
-                                    msg.response_channel,
-                                    ChannelResponse::ChangeState(Err(err)),
-                                );
-                                continue;
-                            }
-                        });
-
-                        let mut i = 0;
-                        let mut subdevice_guard = rt.block_on(self.subdevices.lock());
-                        for subdevice in group
-                            .as_ref()
-                            .expect("group populated immediately after init_single_group")
-                            .iter(maindev)
-                        {
-                            let bytes = subdevice.name().as_bytes();
-                            let len = std::cmp::min(bytes.len(), 127);
-                            // Copy the slice into the array
-                            subdevice_guard[i].name[..len].copy_from_slice(&bytes[..len]);
-                            subdevice_guard[i].product_id = subdevice.identity().product_id;
-                            subdevice_guard[i].revision = subdevice.identity().revision;
-                            subdevice_guard[i].vendor = subdevice.identity().vendor_id;
-                            subdevice_guard[i].device_address = subdevice.configured_address();
-                            i += 1;
-                        }
-                        self.subdevice_count.store(i as u64, Relaxed);
-                        drop(subdevice_guard);
-                        self.explicit_watchdog_addresses.clear();
-                        self.configured_watchdogs.clear();
-                        self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
-                        self.op_mask_stale_threshold = crate::op_cycle::OP_MASK_STALE_THRESHOLD;
-                        self.state.store(EtherCATState::PreOp.into(), Relaxed);
-                        send_response(msg.response_channel, ChannelResponse::ChangeState(Ok(())));
-                    }
-                }
-                EtherCATState::PreOp => {
-                    let maindev = maindevice
-                        .as_ref()
-                        .expect("maindevice must exist while in PreOp");
-                    let res = self.handle_preop(group, maindev, spinner)?;
-                    match res {
-                        PreopResult::Preop(preop_group) => group = Some(preop_group),
-                        PreopResult::PreopPdiDc(preop_pdi_dc) => {
-                            group = None;
-                            group_preop_pdi_dc = Some(preop_pdi_dc);
-                        }
-                    }
-                }
-                EtherCATState::PreopPdi => {
-                    let maindev = maindevice
-                        .as_ref()
-                        .expect("maindevice must exist while in PreopPdi");
-                    let startup = self.handle_preop_pdi(group_preop_pdi_dc, maindev, spinner)?;
-                    group_op = Some(startup.group);
-                    dc_frame_pi_state = startup.dc_pi_state;
-                    group_preop_pdi_dc = None;
-                    continue;
-                }
-
-                EtherCATState::Op => {
-                    let maindevice = maindevice
-                        .as_ref()
-                        .expect("maindevice must exist while in Op");
-                    return futures::executor::block_on(self.handle_op(
-                        group_op,
-                        maindevice,
-                        spinner,
-                        dc_frame_pi_state,
-                    ));
                 }
             }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            None => (),
+        };
+        Ok(())
     }
 
     fn handle_preop(
@@ -367,12 +381,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             return Ok(PreopResult::Preop(group));
         };
 
-        let mut watchdogs = PreopWatchdogState {
-            explicit_addresses: &mut self.explicit_watchdog_addresses,
-            configured: &mut self.configured_watchdogs,
-        };
-        let Some(op_request) = handle_channel_requests(msg, maindevice, &mut group, &mut watchdogs)
-        else {
+        let Some(op_request) = handle_channel_requests(msg, maindevice, &mut group) else {
             return Ok(PreopResult::Preop(group));
         };
         self.pending_state_change = Some(op_request);
@@ -410,14 +419,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     }
 
     fn configure_preop_watchdogs(&mut self, group: &PreopGroup, maindevice: &MainDevice<'_>) {
-        let total_subdevices = group.iter(maindevice).count();
         let Some(default_watchdog) = self.current_config.default_sync_manager_watchdog else {
-            self.watchdog_bus_coverage =
-                if total_subdevices > 0 && self.configured_watchdogs.len() >= total_subdevices {
-                    WatchdogBusCoverage::Complete
-                } else {
-                    WatchdogBusCoverage::Partial
-                };
+            self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
             return;
         };
 
@@ -425,7 +428,6 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             group,
             maindevice,
             default_watchdog,
-            &self.explicit_watchdog_addresses,
             &mut self.configured_watchdogs,
         );
         let Ok(()) = result.inspect_err(|err| {
@@ -613,6 +615,125 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         }
     }
 
+    fn dc_static_sync(
+        &mut self,
+        main_device: &MainDevice<'_>,
+        group_preop_pdi: PreopPdiNoDcGroup,
+        cycle_time: u64,
+        spinner: SpinSleeper,
+    ) -> Result<PreopPdiNoDcGroup, EthercatErr> {
+        let rt = get_async_runtime();
+        let started = Instant::now();
+        let mut sample_window = Instant::now();
+        let mut cycle_had_error = false;
+        // Mirrors ethercrab::dc::configure_dc: the first subdevice with dc_support().any()
+        // is the DC reference clock (and has no DcSystemTimeDifference follower offset).
+        let dc_ref_address = group_preop_pdi
+            .iter(main_device)
+            .find(|s| s.dc_support().any())
+            .map(|s| s.configured_address());
+        let subdevices_meta: Vec<DcSyncSubdeviceMeta> = group_preop_pdi
+            .iter(main_device)
+            .map(|s| {
+                let address = s.configured_address();
+                let poll_diff = should_poll_dc_sync_diff(s.dc_support(), address, dc_ref_address);
+                DcSyncSubdeviceMeta {
+                    address,
+                    name: s.name().to_string(),
+                    poll_diff,
+                }
+            })
+            .collect();
+        let mut sync_state = DcStaticSyncState::new(subdevices_meta.len());
+        let mut readings = Vec::with_capacity(subdevices_meta.len());
+
+        loop {
+            if let Some(reason) = self.take_tx_rx_thread_exit() {
+                return Err(EthercatErr::TxRxThreadExited(reason));
+            }
+            if started.elapsed() >= DC_STATIC_SYNC_TIMEOUT {
+                return rt.block_on(self.record_dc_static_sync_timeout(
+                    main_device,
+                    started,
+                    &sync_state,
+                ));
+            }
+
+            let deadline = Instant::now() + Duration::from_micros(cycle_time);
+            if let Err(err) = rt.block_on(group_preop_pdi.tx_rx_sync_system_time(main_device)) {
+                cycle_had_error = true;
+                sync_state.record_transport_error(format!("tx_rx_sync_system_time: {err}"));
+            }
+            if sample_window.elapsed() >= Duration::from_millis(25) {
+                sample_window = Instant::now();
+                if cycle_had_error {
+                    cycle_had_error = false;
+                    spinner.sleep_until(deadline);
+                    continue;
+                }
+                if poll_dc_static_sync_window(
+                    &group_preop_pdi,
+                    main_device,
+                    &subdevices_meta,
+                    &mut readings,
+                    &mut sync_state,
+                ) {
+                    break;
+                }
+            }
+            spinner.sleep_until(deadline);
+        }
+        Ok(group_preop_pdi)
+    }
+
+    async fn record_dc_static_sync_timeout(
+        &self,
+        main_device: &MainDevice<'_>,
+        started: Instant,
+        sync_state: &DcStaticSyncState,
+    ) -> Result<PreopPdiNoDcGroup, EthercatErr> {
+        let err_suffix = sync_state
+            .last_error
+            .as_deref()
+            .map(|e| format!(", last_error={e}"))
+            .unwrap_or_default();
+        let deviation_display = sync_state
+            .last_max_deviation
+            .map_or_else(|| "none".to_string(), |dev| format!("{dev}ns"));
+        self.record(
+            EtherCATTransition::ConfigureDcSync,
+            main_device,
+            started,
+            Err::<PreopPdiNoDcGroup, _>(format!(
+                "dc_static_sync timed out after {}s (valid_samples={}, last_max_deviation={deviation_display}{err_suffix})",
+                DC_STATIC_SYNC_TIMEOUT.as_secs(),
+                sync_state.valid_samples,
+            )),
+        )
+        .await
+    }
+
+    fn calc_frame_timing(
+        &mut self,
+        cycle_start: Instant,
+        cycle_info: &CycleInfo,
+        state: &mut DcFramePiState,
+        cycle_time_ns: i64,
+    ) {
+        let period_ns = compute_dc_frame_period_ns(cycle_info.dc_system_time, state, cycle_time_ns);
+        self.dc_system_time_ns
+            .store(cycle_info.dc_system_time, Relaxed);
+        self.next_cycle = cycle_start + Duration::from_nanos(period_ns);
+    }
+
+    fn increment_cycle(&self) {
+        if self.cycle.load(Ordering::Acquire) == u64::MAX {
+            self.cycle.store(0, Ordering::Release);
+        } else {
+            self.cycle.fetch_add(1, Ordering::Release);
+        }
+    }
+
     async fn handle_op(
         &mut self,
         group_opt: Option<OpGroup>,
@@ -685,7 +806,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     consecutive_failures,
                 } => {
                     // Record AL snapshot in transition_log; return typed TxRxFailed below.
-                    let _ = self
+                    _ = self
                         .record(
                             EtherCATTransition::TxRx(EtherCATState::Op),
                             ctx.maindevice,
@@ -755,8 +876,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             compute_rescued_retries(now.saturating_duration_since(cycle_start), ctx.pdu_timeout);
         if rescued_retries > 0 {
             let carrier_down = ctx.carrier_path.as_deref().is_some_and(read_carrier_down);
-            // Client handle may have dropped its receiver; telemetry send failure is non-fatal.
-            let _ = self.op_error_tx.send(OpCycleError {
+            _ = self.op_error_tx.send(OpCycleError {
                 cycle: self.cycle.load(Ordering::Acquire),
                 failure: OpCycleFailure::RescuedRetry,
                 consecutive_failures: 0,
@@ -795,8 +915,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
         // A dead TX/RX thread only shows up here as timeouts or a lack of frame slots.
         if let Some(reason) = self.take_tx_rx_thread_exit() {
-            // Client handle may have dropped its receiver; telemetry send failure is non-fatal.
-            let _ = self.op_error_tx.send(OpCycleError {
+            _ = self.op_error_tx.send(OpCycleError {
                 cycle: self.cycle.load(Ordering::Acquire),
                 failure: OpCycleFailure::TxRxThreadExited(reason.clone()),
                 consecutive_failures: outcome.consecutive_failures,
@@ -808,8 +927,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             return OpCycleStep::FatalThreadExited(reason);
         }
 
-        // Client handle may have dropped its receiver; telemetry send failure is non-fatal.
-        let _ = self.op_error_tx.send(OpCycleError {
+        _ = self.op_error_tx.send(OpCycleError {
             cycle: self.cycle.load(Ordering::Acquire),
             failure: OpCycleFailure::TxRx(error),
             consecutive_failures: outcome.consecutive_failures,
@@ -1031,8 +1149,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         );
         let carrier_down = ctx.carrier_path.as_deref().is_some_and(read_carrier_down);
 
-        // Client handle may have dropped its receiver; telemetry send failure is non-fatal.
-        let _ = self.op_error_tx.send(OpCycleError {
+        _ = self.op_error_tx.send(OpCycleError {
             cycle: self.cycle.load(Ordering::Acquire),
             failure: OpCycleFailure::TxRx(ethercrab::error::Error::StateTransition),
             consecutive_failures: 1,
@@ -1043,7 +1160,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         });
 
         // Record AL snapshot in transition_log before returning typed SubdeviceLockedOut.
-        let _ = self
+        _ = self
             .record(
                 transition,
                 ctx.maindevice,
@@ -1090,364 +1207,184 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         self.output_consumer.finish_read();
     }
 
-    fn dc_static_sync(
-        &mut self,
-        main_device: &MainDevice<'_>,
-        group_preop_pdi: PreopPdiNoDcGroup,
-        cycle_time: u64,
-        spinner: SpinSleeper,
-    ) -> Result<PreopPdiNoDcGroup, EthercatErr> {
-        let rt = get_async_runtime();
-        let started = Instant::now();
-        let mut sample_window = Instant::now();
-        let mut cycle_had_error = false;
-        // Mirrors ethercrab::dc::configure_dc: the first subdevice with dc_support().any()
-        // is the DC reference clock (and has no DcSystemTimeDifference follower offset).
-        let dc_ref_address = group_preop_pdi
-            .iter(main_device)
-            .find(|s| s.dc_support().any())
-            .map(|s| s.configured_address());
-        let subdevices_meta: Vec<DcSyncSubdeviceMeta> = group_preop_pdi
-            .iter(main_device)
-            .map(|s| {
-                let address = s.configured_address();
-                let poll_diff = should_poll_dc_sync_diff(s.dc_support(), address, dc_ref_address);
-                DcSyncSubdeviceMeta {
-                    address,
-                    name: s.name().to_string(),
-                    poll_diff,
-                }
-            })
-            .collect();
-        let mut sync_state = DcStaticSyncState::new(subdevices_meta.len());
-        let mut readings = Vec::with_capacity(subdevices_meta.len());
+    pub fn ethercat_state_machine(&mut self) -> Result<(), EthercatErr> {
+        // Catch panics here instead of installing a global panic hook, which would replace the
+        // application's own. The controller is not touched again after a panic, so it is fine
+        // that its state may be inconsistent.
+        let result = match catch_unwind(AssertUnwindSafe(|| self.run_state_machine())) {
+            Ok(result) => result,
+            Err(payload) => {
+                let message = panic_message(payload.as_ref());
+                tracing::error!("EtherCAT state machine panicked: {message}");
+                self.all_subdevices_operational.store(false, Relaxed);
+                self.subdevice_op_mask.store(0, Relaxed);
+                self.inputs_ready.store(false, Relaxed);
+                self.state.store(EtherCATState::NoInterface.into(), Relaxed);
+                Err(EthercatErr::Panicked(message))
+            }
+        };
+        if result.is_err() {
+            self.all_subdevices_operational.store(false, Relaxed);
+            self.subdevice_op_mask.store(0, Relaxed);
+            self.inputs_ready.store(false, Relaxed);
+        }
+        // The state machine only returns on failure, so tell a waiting state change why.
+        if let (Err(err), Some(response_channel)) = (&result, self.pending_state_change.take()) {
+            send_response(
+                response_channel,
+                ChannelResponse::ChangeState(Err(err.clone())),
+            );
+        }
+        result
+    }
+
+    fn run_state_machine(&mut self) -> Result<(), EthercatErr> {
+        let mut _ethercat_tx_rx_handle: Result<JoinHandle<()>, std::io::Error>;
+        let mut group: Option<PreopGroup> = None;
+        let mut group_preop_pdi_dc: Option<PreopPdiDcGroup> = None;
+        let mut group_op: Option<OpGroup> = None;
+        let mut maindevice: Option<MainDevice> = None;
+        let mut dc_frame_pi_state = DcFramePiState::default();
+        let spinner = SpinSleeper::new(200_000);
 
         loop {
-            if let Some(reason) = self.take_tx_rx_thread_exit() {
-                return Err(EthercatErr::TxRxThreadExited(reason));
-            }
-            if started.elapsed() >= DC_STATIC_SYNC_TIMEOUT {
-                return rt.block_on(self.record_dc_static_sync_timeout(
-                    main_device,
-                    started,
-                    &sync_state,
-                ));
-            }
+            let state: EtherCATState = self.state.load(Relaxed).into();
 
-            let deadline = Instant::now() + Duration::from_micros(cycle_time);
-            if let Err(err) = rt.block_on(group_preop_pdi.tx_rx_sync_system_time(main_device)) {
-                cycle_had_error = true;
-                sync_state.record_transport_error(format!("tx_rx_sync_system_time: {err}"));
-            }
-            if sample_window.elapsed() >= Duration::from_millis(25) {
-                sample_window = Instant::now();
-                if cycle_had_error {
-                    cycle_had_error = false;
-                    spinner.sleep_until(deadline);
+            match state {
+                EtherCATState::NoInterface => {
+                    if self.interface.is_some() {
+                        self.state.store(EtherCATState::Init.into(), Relaxed);
+                    }
+                }
+                EtherCATState::Boot => {
+                    // Do Nothing
+                }
+                EtherCATState::Init => {
+                    let msg = match self.rx_channel.try_recv() {
+                        Ok(value) => value,
+                        Err(_) => continue,
+                    };
+
+                    match msg.channel_request {
+                        ChannelRequests::ChangeState(ether_catstate) => match ether_catstate {
+                            EtherCATState::PreOp => (),
+                            to => {
+                                let err = EthercatErr::InvalidStateChange {
+                                    from: EtherCATState::Init,
+                                    to,
+                                };
+                                send_response(
+                                    msg.response_channel,
+                                    ChannelResponse::ChangeState(Err(err)),
+                                );
+                                continue;
+                            }
+                        },
+                        // Not implemented yet
+                        ChannelRequests::Shutdown() => continue,
+                        _ => continue,
+                    }
+
+                    if let Some(interface) = self.interface.clone() {
+                        if let Some(reason) = self.take_tx_rx_thread_exit() {
+                            return Err(EthercatErr::TxRxThreadExited(reason));
+                        }
+                        if maindevice.is_none() {
+                            let tx_rx_thread;
+                            (maindevice, tx_rx_thread) = setup_tx_rx_thread(
+                                interface,
+                                self.current_config.realtime_optimizations.clone(),
+                                self.current_config.tx_rx_config.clone(),
+                                self.current_config.pdu_timeout,
+                            );
+                            self.tx_rx_thread = Some(tx_rx_thread);
+                        }
+                        let rt = get_async_runtime();
+                        let maindev = maindevice
+                            .as_ref()
+                            .expect("maindevice initialized before Init -> PreOp transition");
+
+                        let res = rt.block_on(self.transition(
+                            EtherCATTransition::InitGroup,
+                            maindev,
+                            maindev.init_single_group::<MAX_SUBDEVICES, PDI_LEN>(ethercat_now),
+                        ));
+
+                        group = Some(match res {
+                            Ok(group) => group,
+                            Err(err) => {
+                                self.state.store(EtherCATState::Init.into(), Relaxed);
+                                send_response(
+                                    msg.response_channel,
+                                    ChannelResponse::ChangeState(Err(err)),
+                                );
+                                continue;
+                            }
+                        });
+
+                        let mut i = 0;
+                        let mut subdevice_guard = rt.block_on(self.subdevices.lock());
+                        for subdevice in group
+                            .as_ref()
+                            .expect("group populated immediately after init_single_group")
+                            .iter(maindev)
+                        {
+                            let bytes = subdevice.name().as_bytes();
+                            let len = std::cmp::min(bytes.len(), 127);
+                            // Copy the slice into the array
+                            subdevice_guard[i].name[..len].copy_from_slice(&bytes[..len]);
+                            subdevice_guard[i].product_id = subdevice.identity().product_id;
+                            subdevice_guard[i].revision = subdevice.identity().revision;
+                            subdevice_guard[i].vendor = subdevice.identity().vendor_id;
+                            subdevice_guard[i].device_address = subdevice.configured_address();
+                            i += 1;
+                        }
+                        self.subdevice_count.store(i as u64, Relaxed);
+                        drop(subdevice_guard);
+                        self.configured_watchdogs.clear();
+                        self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
+                        self.op_mask_stale_threshold = crate::op_cycle::OP_MASK_STALE_THRESHOLD;
+                        self.state.store(EtherCATState::PreOp.into(), Relaxed);
+                        send_response(msg.response_channel, ChannelResponse::ChangeState(Ok(())));
+                    }
+                }
+                EtherCATState::PreOp => {
+                    let maindev = maindevice
+                        .as_ref()
+                        .expect("maindevice must exist while in PreOp");
+                    let res = self.handle_preop(group, maindev, spinner)?;
+                    match res {
+                        PreopResult::Preop(preop_group) => group = Some(preop_group),
+                        PreopResult::PreopPdiDc(preop_pdi_dc) => {
+                            group = None;
+                            group_preop_pdi_dc = Some(preop_pdi_dc);
+                        }
+                    }
+                }
+                EtherCATState::PreopPdi => {
+                    let maindev = maindevice
+                        .as_ref()
+                        .expect("maindevice must exist while in PreopPdi");
+                    let startup = self.handle_preop_pdi(group_preop_pdi_dc, maindev, spinner)?;
+                    group_op = Some(startup.group);
+                    dc_frame_pi_state = startup.dc_pi_state;
+                    group_preop_pdi_dc = None;
                     continue;
                 }
-                if poll_dc_static_sync_window(
-                    &group_preop_pdi,
-                    main_device,
-                    &subdevices_meta,
-                    &mut readings,
-                    &mut sync_state,
-                ) {
-                    break;
+
+                EtherCATState::Op => {
+                    let maindevice = maindevice
+                        .as_ref()
+                        .expect("maindevice must exist while in Op");
+                    return futures::executor::block_on(self.handle_op(
+                        group_op,
+                        maindevice,
+                        spinner,
+                        dc_frame_pi_state,
+                    ));
                 }
             }
-            spinner.sleep_until(deadline);
-        }
-        Ok(group_preop_pdi)
-    }
-
-    async fn record_dc_static_sync_timeout(
-        &self,
-        main_device: &MainDevice<'_>,
-        started: Instant,
-        sync_state: &DcStaticSyncState,
-    ) -> Result<PreopPdiNoDcGroup, EthercatErr> {
-        let err_suffix = sync_state
-            .last_error
-            .as_deref()
-            .map(|e| format!(", last_error={e}"))
-            .unwrap_or_default();
-        let deviation_display = sync_state
-            .last_max_deviation
-            .map_or_else(|| "none".to_string(), |dev| format!("{dev}ns"));
-        self.record(
-            EtherCATTransition::ConfigureDcSync,
-            main_device,
-            started,
-            Err::<PreopPdiNoDcGroup, _>(format!(
-                "dc_static_sync timed out after {}s (valid_samples={}, last_max_deviation={deviation_display}{err_suffix})",
-                DC_STATIC_SYNC_TIMEOUT.as_secs(),
-                sync_state.valid_samples,
-            )),
-        )
-        .await
-    }
-
-    // Why the TX/RX thread stopped, if it has. Joins it, so this returns the reason once.
-    fn take_tx_rx_thread_exit(&mut self) -> Option<String> {
-        if !self.tx_rx_thread.as_ref()?.is_finished() {
-            return None;
-        }
-        let reason = match self.tx_rx_thread.take()?.join() {
-            Ok(Ok(())) => "TX/RX task exited".to_string(),
-            Ok(Err(reason)) => reason,
-            Err(payload) => format!("TX/RX thread panicked: {}", panic_message(payload.as_ref())),
-        };
-        Some(reason)
-    }
-
-    fn apply_op_optimizations(&self) -> Result<(), EthercatErr> {
-        let Some(opt) = &self.current_config.realtime_optimizations else {
-            return Ok(());
-        };
-        let id = core_affinity::CoreId {
-            id: opt.ethercat_loop_thread_core,
-        };
-        set_current_thread_rt_priority(opt.ethercat_loop_thread_priority);
-        core_affinity::set_for_current(id);
-        if opt.lock_memory {
-            let flags = MCL_CURRENT | MCL_FUTURE;
-            let result = unsafe { mlockall(flags) };
-            if result != 0 {
-                return Err(EthercatErr::MemoryLock(result));
-            }
-        }
-        Ok(())
-    }
-
-    fn calc_frame_timing(
-        &mut self,
-        cycle_start: Instant,
-        cycle_info: &CycleInfo,
-        state: &mut DcFramePiState,
-        cycle_time_ns: i64,
-    ) {
-        let period_ns = compute_dc_frame_period_ns(cycle_info.dc_system_time, state, cycle_time_ns);
-        self.dc_system_time_ns
-            .store(cycle_info.dc_system_time, Relaxed);
-        self.next_cycle = cycle_start + Duration::from_nanos(period_ns);
-    }
-
-    fn increment_cycle(&self) {
-        if self.cycle.load(Ordering::Acquire) == u64::MAX {
-            self.cycle.store(0, Ordering::Release);
-        } else {
-            self.cycle.fetch_add(1, Ordering::Release);
-        }
-    }
-}
-
-fn setup_tx_rx_thread(
-    interface: String,
-    opt: Option<RtOptimizationConfig>,
-    tx_rx_config: MasterTxRxConfig,
-    pdu_timeout: Duration,
-) -> (Option<MainDevice<'static>>, JoinHandle<Result<(), String>>) {
-    let (tx, rx, pdu) = PDU_STORAGE.try_split().expect("can only split once");
-    let pdu_tx = tx;
-    let pdu_rx = rx;
-
-    let tx_rx_thread = std::thread::Builder::new()
-        .name("EthercatTxRxThread".to_owned())
-        .spawn(move || {
-            if let Some(opt) = opt {
-                let id = core_affinity::CoreId {
-                    id: opt.ethercat_io_thread_core,
-                };
-                set_current_thread_rt_priority(opt.ethercat_io_thread_priority);
-                core_affinity::set_for_current(id);
-                #[cfg(target_os = "linux")]
-                if let Some(irq_core) = opt.pin_irq_core
-                    && let Err(e) = set_irq_affinity(&interface, irq_core as u32)
-                {
-                    tracing::warn!("set_irq_affinity failed, performance may be degraded: {e}");
-                }
-            }
-
-            match tx_rx_config {
-                #[cfg(target_os = "linux")]
-                MasterTxRxConfig::TxRxIoUring => {
-                    ethercrab::std::tx_rx_task_io_uring(&interface, pdu_tx, pdu_rx)
-                        .map(|_| ())
-                        .map_err(|e| format!("TX/RX task (io_uring) failed: {e}"))
-                }
-                // smol::block_on drives the async-io reactor the socket is registered with
-                _ => smol::block_on(async {
-                    let task = ethercrab::std::tx_rx_task(&interface, pdu_tx, pdu_rx)
-                        .map_err(|e| format!("Failed to create TX/RX task: {e}"))?;
-                    task.await
-                        .map(|_| ())
-                        .map_err(|e| format!("TX/RX task failed: {e}"))
-                }),
-            }
-        })
-        .expect("Failed to spawn TX/RX thread");
-
-    let maindevice = Some(MainDevice::new(
-        pdu,
-        Timeouts {
-            state_transition: Duration::from_millis(20000),
-            pdu: pdu_timeout,
-            eeprom: Duration::from_millis(100),
-            wait_loop_delay: Duration::from_millis(0),
-            mailbox_echo: Duration::from_millis(100),
-            mailbox_response: Duration::from_millis(1000),
-        },
-        MainDeviceConfig {
-            // Allow 2 retries (3 attempts total) so single-frame drops or non-RT startup jitter
-            // spikes do not abort transitions; with the 25 ms default pdu_timeout worst-case
-            // lost-frame latency stays at 75 ms (below the 100 ms Beckhoff SM watchdog).
-            retry_behaviour: RetryBehaviour::Count(2),
-            dc_static_sync_iterations: 10_000,
-        },
-    ));
-    (maindevice, tx_rx_thread)
-}
-
-/// Handle a request in PreOp. Returns the response channel of an accepted request to go to OP,
-/// which is answered once the transition has finished.
-fn handle_channel_requests(
-    msg: ChannelRequest,
-    maindev: &MainDevice<'_>,
-    preop_group: &mut PreopGroup,
-    watchdogs: &mut PreopWatchdogState<'_>,
-) -> Option<EtherCATThreadResponseChannel> {
-    match msg.channel_request {
-        ChannelRequests::ChangeState(ether_catstate) => {
-            let res = match ether_catstate {
-                EtherCATState::Op => return Some(msg.response_channel),
-                EtherCATState::NoInterface | EtherCATState::PreOp => Ok(()),
-                to => Err(EthercatErr::InvalidStateChange {
-                    from: EtherCATState::PreOp,
-                    to,
-                }),
-            };
-            send_response(msg.response_channel, ChannelResponse::ChangeState(res));
-            None
-        }
-        // Not yet implemented
-        ChannelRequests::Shutdown() => None,
-        ChannelRequests::SdoWriteRequest(request) => {
-            let res = sdo_write(maindev, preop_group, request);
-            send_response(msg.response_channel, ChannelResponse::SdoWriteResponse(res));
-            None
-        }
-        ChannelRequests::SdoReadRequest(request) => {
-            match request.type_flag {
-                SdoType::BOOL => {
-                    let res = sdo_read::<bool>(maindev, preop_group, request);
-                    send_response(msg.response_channel, ChannelResponse::SdoResponseBool(res));
-                }
-                SdoType::U8 => {
-                    let res = sdo_read::<u8>(maindev, preop_group, request);
-                    send_response(msg.response_channel, ChannelResponse::SdoResponseU8(res));
-                }
-                SdoType::U16 => {
-                    let res = sdo_read::<u16>(maindev, preop_group, request);
-                    send_response(msg.response_channel, ChannelResponse::SdoResponseU16(res));
-                }
-                SdoType::U32 => {
-                    let res = sdo_read::<u32>(maindev, preop_group, request);
-                    send_response(msg.response_channel, ChannelResponse::SdoResponseU32(res));
-                }
-                SdoType::I16 => {
-                    let res = sdo_read::<i16>(maindev, preop_group, request);
-                    send_response(msg.response_channel, ChannelResponse::SdoResponseI16(res));
-                }
-                SdoType::I32 => {
-                    let res = sdo_read::<i32>(maindev, preop_group, request);
-                    send_response(msg.response_channel, ChannelResponse::SdoResponseI32(res));
-                }
-            }
-
-            None
-        }
-        ChannelRequests::EepromRead {
-            device_address,
-            word_address,
-        } => {
-            let res = eeprom_read(maindev, preop_group, device_address, word_address);
-            send_response(
-                msg.response_channel,
-                ChannelResponse::EepromReadResponse(res),
-            );
-            None
-        }
-        ChannelRequests::EepromWrite {
-            device_address,
-            word_address,
-            value,
-        } => {
-            let res = eeprom_write(maindev, preop_group, device_address, word_address, value);
-            send_response(
-                msg.response_channel,
-                ChannelResponse::EepromWriteResponse(res),
-            );
-            None
-        }
-        ChannelRequests::EnableDCSync0(device_address) => {
-            let res = enable_dc_sync(preop_group, maindev, device_address);
-            send_response(
-                msg.response_channel,
-                ChannelResponse::EnableDCSync0Response(res),
-            );
-            None
-        }
-        ChannelRequests::EnableDCSync01(device_address, sync1_period) => {
-            let res = enable_dc_sync01(preop_group, maindev, device_address, sync1_period);
-            send_response(
-                msg.response_channel,
-                ChannelResponse::EnableDCSync01Response(res),
-            );
-            None
-        }
-        ChannelRequests::SetSyncManagerWatchdog(device_address, duration) => {
-            let res =
-                set_sync_manager_watchdog_tracked(preop_group, maindev, device_address, duration)
-                    .map(|tracked| {
-                        ConfiguredWatchdog::record_explicit_override(
-                            watchdogs.configured,
-                            watchdogs.explicit_addresses,
-                            tracked,
-                        );
-                    });
-            send_response(
-                msg.response_channel,
-                ChannelResponse::SetSyncManagerWatchdogResponse(res),
-            );
-            None
-        }
-        ChannelRequests::ConfigureOversampling(device_address, oversampling_settings) => {
-            let res = configure_oversampling(
-                preop_group,
-                maindev,
-                device_address,
-                &oversampling_settings,
-            );
-            send_response(
-                msg.response_channel,
-                ChannelResponse::ConfigureOversamplingResponse(res),
-            );
-            None
-        }
-        ChannelRequests::BulkSdoWrite(sdo_requests) => {
-            let mut failed_writes = vec![];
-            for write in sdo_requests {
-                let sdo_index = write.sdo_index;
-                if let Err(e) = sdo_write(maindev, preop_group, write) {
-                    failed_writes.push((sdo_index, e));
-                }
-            }
-            send_response(
-                msg.response_channel,
-                ChannelResponse::BulkSdoWriteResponse(failed_writes),
-            );
-            None
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -1663,19 +1600,10 @@ impl DcStaticSyncState {
     }
 }
 
-/// The message passed to `panic!`, if it was a string.
-fn panic_message(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        message.to_string()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "non-string panic payload".to_string()
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::panic::catch_unwind;
+
     use ethercrab::DcSupport;
     use ethercrab::error::Error;
     use ethercrab::error::TimeoutError;
@@ -1685,7 +1613,20 @@ mod tests {
     use super::DcFramePiState;
     use super::DcStaticSyncState;
     use super::compute_dc_frame_period_ns;
+    use super::panic_message;
     use super::should_poll_dc_sync_diff;
+
+    #[test]
+    fn panic_message_reads_str_and_string_payloads() {
+        let payload = catch_unwind(|| panic!("static message")).unwrap_err();
+        assert_eq!(panic_message(payload.as_ref()), "static message");
+
+        let payload = catch_unwind(|| panic!("formatted {}", 42)).unwrap_err();
+        assert_eq!(panic_message(payload.as_ref()), "formatted 42");
+
+        let payload = catch_unwind(|| std::panic::panic_any(7u32)).unwrap_err();
+        assert_eq!(panic_message(payload.as_ref()), "non-string panic payload");
+    }
 
     #[test]
     fn compute_dc_frame_period_handles_zero_high_bit_and_invalid_cycle_times() {
