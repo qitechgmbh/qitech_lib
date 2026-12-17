@@ -40,7 +40,11 @@ pub struct StepperVelocityEL70x1Output {
     /// `reduce_torque` from [`crate::pdo::el70x1::StmControl`]
     pub reduce_torque: bool,
 
-    /// `reset` from [`crate::pdo::el70x1::StmControl`]
+    /// Manual reset command for [`crate::pdo::el70x1::StmControl`] (`7010:02`).
+    ///
+    /// Reflects manual caller intent (excluding internal automatic error-reset pulses) so
+    /// read-modify-write helpers do not latch automatic pulses. Level-controlled: callers must
+    /// clear `reset` back to `false` after issuing a manual pulse.
     pub reset: bool,
 
     /// `set_counter` and `set_counter_value` from [`crate::pdo::el70x1::EncControl`]

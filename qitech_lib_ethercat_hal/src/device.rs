@@ -163,6 +163,21 @@ pub trait EthercatDeviceProcessing {
     fn output_pre_process(&mut self) -> Result<(), DeviceError> {
         Ok(())
     }
+
+    /// Updates cached bus-level operational state for the underlying EtherCAT subdevice.
+    ///
+    /// Called by the cyclic runtime (for example `qitech_framework`) from live per-subdevice
+    /// `OP` state. The default implementation is a no-op for drivers that do not track it.
+    fn set_bus_operational(&mut self, _operational: bool) {}
+
+    /// Returns the last operational state passed to [`Self::set_bus_operational`].
+    ///
+    /// Defaults to `true`. Only drivers that override [`Self::set_bus_operational`] (such as the
+    /// `EL70xx` stepper drivers) track per-subdevice state; all other drivers always return
+    /// `true`.
+    fn is_bus_operational(&self) -> bool {
+        true
+    }
 }
 
 /// A constructor trait for devices
