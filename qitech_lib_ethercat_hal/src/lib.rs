@@ -11,7 +11,7 @@ pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
 mod op_cycle;
-pub mod op_recovery;
+mod op_recovery;
 pub mod pdo;
 pub mod sdo;
 pub mod shared_config;
@@ -84,7 +84,7 @@ pub const MAX_SUBDEVICES: usize = 32;
 pub const MAX_PDU_DATA: usize = PduStorage::element_size(512);
 pub const MAX_FRAMES: usize = 32;
 pub const PDI_LEN: usize = 1024;
-pub const BASE_SUBDEVICE_ADDRESS: u16 = 0x1000;
+pub(crate) const BASE_SUBDEVICE_ADDRESS: u16 = 0x1000;
 
 pub(crate) fn subdevice_op_bit(device_address: u16) -> Option<u32> {
     const { assert!(MAX_SUBDEVICES <= 32) };
@@ -331,10 +331,6 @@ where
         self.subdevice_op_mask.load(Relaxed)
     }
 
-    pub fn is_subdevice_operational(&self, device_address: u16) -> bool {
-        is_subdevice_operational_in_mask(self.subdevice_op_mask(), device_address)
-    }
-
     pub fn get_dc_sys_time_ns(&self) -> u64 {
         self.dc_sys_time.load(Relaxed)
     }
@@ -449,10 +445,6 @@ where
 
     pub fn subdevice_op_mask(&self) -> u32 {
         self.app_handle.subdevice_op_mask()
-    }
-
-    pub fn is_subdevice_operational(&self, device_address: u16) -> bool {
-        self.app_handle.is_subdevice_operational(device_address)
     }
 
     /// Next `tx_rx` failure reported by the controller in OP, if any. Doesn't block.

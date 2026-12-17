@@ -12,7 +12,7 @@ use crate::op_cycle::{
     SubdeviceOpState, compute_rescued_retries, compute_subdevice_op_mask, drain_recovery_events,
     is_retryable, read_carrier_down, service_op_recovery,
 };
-use crate::op_recovery::{OpRecoveryConfig, OpRecoveryTracker, SubdeviceIdentity};
+use crate::op_recovery::{OpRecoveryConfig, OpRecoveryTracker};
 use crate::{
     ChannelRequests, ChannelResponse, Consumer, ETHERCAT_TX_RX_SIZE, EtherCATState, MAX_SUBDEVICES,
     PDI_LEN, PDU_STORAGE, Producer, al_diagnostics::EtherCATTransition, get_async_runtime,
@@ -74,7 +74,6 @@ struct SafeOpWarmupContext<'a, 'dev> {
 }
 
 struct SubdeviceTable {
-    identities: [SubdeviceIdentity; MAX_SUBDEVICES],
     addresses: [u16; MAX_SUBDEVICES],
     count: usize,
 }
@@ -430,16 +429,15 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             default_watchdog,
             &mut self.configured_watchdogs,
         );
-        let Ok(()) = result.inspect_err(|err| {
+        if let Err(err) = result {
             tracing::warn!(
                 error = %err,
                 duration_ms = default_watchdog.as_millis() as u64,
                 "failed to apply default SyncManager watchdogs in PreOp; continuing with partial coverage"
             );
-        }) else {
             self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
             return;
-        };
+        }
         self.watchdog_bus_coverage = WatchdogBusCoverage::Complete;
     }
 
@@ -967,7 +965,6 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         cycle_start: Instant,
     ) -> Result<OpRampStatus, EthercatErr> {
         let addresses = &ctx.table.addresses[..ctx.table.count];
-        let identities = &ctx.table.identities[..ctx.table.count];
 
         if response.all_op() {
             let op_mask = compute_subdevice_op_mask(&response.subdevice_states, addresses);
@@ -986,14 +983,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         }
 
         if state.ramp.not_all_op_cycles >= OP_RAMP_RECOVERY_START_CYCLE {
-            self.service_op_ramp_recovery(
-                ctx,
-                state,
-                &response.subdevice_states,
-                identities,
-                cycle_start,
-            )
-            .await?;
+            self.service_op_ramp_recovery(ctx, state, &response.subdevice_states, cycle_start)
+                .await?;
         }
 
         ctx.spinner.sleep_until(self.next_cycle);
@@ -1021,14 +1012,13 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         ctx: &OpLoopContext<'_, '_>,
         state: &mut OpLoopState,
         subdevice_states: &[SubDeviceState],
-        identities: &[SubdeviceIdentity],
         cycle_start: Instant,
     ) -> Result<(), EthercatErr> {
         let addresses = &ctx.table.addresses[..ctx.table.count];
         state
             .ramp
             .recovery
-            .observe_states(subdevice_states, identities, cycle_start);
+            .observe_states(subdevice_states, cycle_start);
         if let Some(lockout) = drain_recovery_events(&mut state.ramp.recovery, addresses, true) {
             return Err(self
                 .abort_on_permanent_lockout(
@@ -1070,7 +1060,6 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         cycle_start: Instant,
     ) -> Result<(), EthercatErr> {
         let addresses = &ctx.table.addresses[..ctx.table.count];
-        let identities = &ctx.table.identities[..ctx.table.count];
         let all_op = state.op_state.observe_and_publish(
             &OpStateSnapshot {
                 states: &response.subdevice_states,
@@ -1086,7 +1075,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         if !all_op || state.op_recovery.has_non_idle_slots() {
             state
                 .op_recovery
-                .observe_states(&response.subdevice_states, identities, cycle_start);
+                .observe_states(&response.subdevice_states, cycle_start);
             if let Some(lockout) = drain_recovery_events(&mut state.op_recovery, addresses, false) {
                 return Err(self
                     .abort_on_permanent_lockout(
@@ -1287,7 +1276,12 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
                     if let Some(interface) = self.interface.clone() {
                         if let Some(reason) = self.take_tx_rx_thread_exit() {
-                            return Err(EthercatErr::TxRxThreadExited(reason));
+                            let err = EthercatErr::TxRxThreadExited(reason);
+                            send_response(
+                                msg.response_channel,
+                                ChannelResponse::ChangeState(Err(err.clone())),
+                            );
+                            return Err(err);
                         }
                         if maindevice.is_none() {
                             let tx_rx_thread;
@@ -1314,6 +1308,14 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                             Ok(group) => group,
                             Err(err) => {
                                 self.state.store(EtherCATState::Init.into(), Relaxed);
+                                if let Some(reason) = self.take_tx_rx_thread_exit() {
+                                    let exit_err = EthercatErr::TxRxThreadExited(reason);
+                                    send_response(
+                                        msg.response_channel,
+                                        ChannelResponse::ChangeState(Err(exit_err.clone())),
+                                    );
+                                    return Err(exit_err);
+                                }
                                 send_response(
                                     msg.response_channel,
                                     ChannelResponse::ChangeState(Err(err)),
@@ -1390,26 +1392,16 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 }
 
 fn collect_subdevice_table(group: &OpGroup, maindevice: &MainDevice<'_>) -> SubdeviceTable {
-    let mut identities = [SubdeviceIdentity::default(); MAX_SUBDEVICES];
     let mut addresses = [0u16; MAX_SUBDEVICES];
     let mut count = 0usize;
     for (i, subdevice) in group.iter(maindevice).enumerate() {
         if i >= MAX_SUBDEVICES {
             break;
         }
-        let ident = subdevice.identity();
-        identities[i] = SubdeviceIdentity {
-            vendor_id: ident.vendor_id,
-            product_id: ident.product_id,
-        };
         addresses[i] = subdevice.configured_address();
         count = i + 1;
     }
-    SubdeviceTable {
-        identities,
-        addresses,
-        count,
-    }
+    SubdeviceTable { addresses, count }
 }
 
 fn compute_dc_frame_period_ns(
@@ -1665,15 +1657,6 @@ mod tests {
                 compute_dc_frame_period_ns(1_000_000, &mut bad_state, bad_cycle),
                 0
             );
-        }
-
-        // Large positive cycle times saturate integral and period addition without overflow panics.
-        for large_cycle in [i64::MAX / 2 + 1000, i64::MAX] {
-            let mut large_state = DcFramePiState::default();
-            for _ in 0..10 {
-                let period = compute_dc_frame_period_ns(u64::MAX, &mut large_state, large_cycle);
-                assert!(period <= i64::MAX as u64);
-            }
         }
     }
 

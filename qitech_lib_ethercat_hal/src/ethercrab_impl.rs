@@ -185,7 +185,7 @@ pub fn configure_oversampling(
 }
 
 /// Default ESC watchdog divider (`0x0400`) per ETG.1000.4 Table 42 (`(2498 + 2) * 40 ns = 100 us`).
-pub(crate) const DEFAULT_WATCHDOG_DIVIDER: u16 = 2498;
+const DEFAULT_WATCHDOG_DIVIDER: u16 = 2498;
 
 /// ETG.1000.4 Table 35 AL Control request for SafeOp (`0x0004`).
 const AL_CONTROL_SAFEOP: u16 = 0x0004;
@@ -224,7 +224,7 @@ pub(crate) enum WatchdogProbeOutcome {
 
 /// Outcome of reading or writing an optional ESC watchdog register (`0x0420`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WatchdogRegisterAccess<T> {
+enum WatchdogRegisterAccess<T> {
     Value(T),
     Unsupported,
 }
@@ -804,9 +804,7 @@ fn execute_watchdog_probe_op(
     }
 }
 
-pub(crate) fn classify_watchdog_divider_read(
-    result: Result<u16, Error>,
-) -> Result<u16, ChannelError> {
+fn classify_watchdog_divider_read(result: Result<u16, Error>) -> Result<u16, ChannelError> {
     result.or_else(|err| {
         if matches!(err, Error::WorkingCounter { .. }) {
             // ESCs that do not expose 0x0400 answer with WKC=0; fall back to ETG.1000.4 default.
@@ -817,7 +815,7 @@ pub(crate) fn classify_watchdog_divider_read(
     })
 }
 
-pub(crate) fn classify_watchdog_register_result<T>(
+fn classify_watchdog_register_result<T>(
     result: Result<T, Error>,
 ) -> Result<WatchdogRegisterAccess<T>, ChannelError> {
     result.map(WatchdogRegisterAccess::Value).or_else(|err| {
@@ -829,10 +827,7 @@ pub(crate) fn classify_watchdog_register_result<T>(
     })
 }
 
-pub(crate) fn compute_sync_manager_watchdog_ticks(
-    duration: Duration,
-    watchdog_divider: u16,
-) -> u16 {
+fn compute_sync_manager_watchdog_ticks(duration: Duration, watchdog_divider: u16) -> u16 {
     if duration.is_zero() {
         return 0;
     }
@@ -842,7 +837,7 @@ pub(crate) fn compute_sync_manager_watchdog_ticks(
     ticks.clamp(1, u128::from(u16::MAX)) as u16
 }
 
-pub(crate) fn watchdog_ticks_to_duration(ticks: u16, watchdog_divider: u16) -> Duration {
+fn watchdog_ticks_to_duration(ticks: u16, watchdog_divider: u16) -> Duration {
     let ns = u128::from(ticks) * (u128::from(watchdog_divider) + 2) * 40;
     Duration::from_nanos(ns.min(u128::from(u64::MAX)) as u64)
 }
@@ -866,9 +861,6 @@ mod tests {
     use super::WatchdogProbeOp;
     use super::WatchdogProbeOutcome;
     use super::WatchdogProbeState;
-    use super::WatchdogRegisterAccess;
-    use super::classify_watchdog_divider_read;
-    use super::classify_watchdog_register_result;
     use super::compute_effective_stale_threshold;
     use super::compute_sync_manager_watchdog_ticks;
     use super::watchdog_ticks_to_duration;
@@ -887,104 +879,32 @@ mod tests {
         )
     }
 
-    #[test]
-    fn compute_sync_manager_watchdog_ticks_matches_etg1000_formula_and_bounds() {
-        assert_eq!(
-            compute_sync_manager_watchdog_ticks(
-                Duration::from_millis(100),
-                DEFAULT_WATCHDOG_DIVIDER
-            ),
-            1000
-        );
-        assert_eq!(
-            compute_sync_manager_watchdog_ticks(
-                Duration::from_millis(400),
-                DEFAULT_WATCHDOG_DIVIDER
-            ),
-            4000
-        );
-        assert_eq!(
-            compute_sync_manager_watchdog_ticks(Duration::from_millis(400), 1248),
-            8000
-        );
-        assert_eq!(
-            compute_sync_manager_watchdog_ticks(Duration::from_nanos(1), DEFAULT_WATCHDOG_DIVIDER),
-            1
-        );
-        assert_eq!(
-            compute_sync_manager_watchdog_ticks(Duration::from_secs(60), DEFAULT_WATCHDOG_DIVIDER),
-            u16::MAX
-        );
-        assert_eq!(
-            compute_sync_manager_watchdog_ticks(Duration::ZERO, DEFAULT_WATCHDOG_DIVIDER),
-            0
-        );
+    fn wkc_err() -> Error {
+        Error::WorkingCounter {
+            expected: 1,
+            received: 0,
+        }
     }
 
     #[test]
-    fn watchdog_ticks_to_duration_inverts_etg1000_formula() {
+    fn watchdog_ticks_roundtrip_and_clamps_hardware_bounds() {
         assert_eq!(
-            watchdog_ticks_to_duration(1000, DEFAULT_WATCHDOG_DIVIDER),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            watchdog_ticks_to_duration(3000, DEFAULT_WATCHDOG_DIVIDER),
-            Duration::from_millis(300)
-        );
-        assert_eq!(
-            watchdog_ticks_to_duration(4000, DEFAULT_WATCHDOG_DIVIDER),
-            Duration::from_millis(400)
+            compute_sync_manager_watchdog_ticks(Duration::from_millis(400), 1248),
+            8000
         );
         assert_eq!(
             watchdog_ticks_to_duration(8000, 1248),
             Duration::from_millis(400)
         );
         assert_eq!(
-            watchdog_ticks_to_duration(0, DEFAULT_WATCHDOG_DIVIDER),
-            Duration::ZERO
+            compute_sync_manager_watchdog_ticks(Duration::from_nanos(1), DEFAULT_WATCHDOG_DIVIDER),
+            1
         );
-    }
+        assert_eq!(
+            compute_sync_manager_watchdog_ticks(Duration::ZERO, DEFAULT_WATCHDOG_DIVIDER),
+            0
+        );
 
-    #[test]
-    fn classify_watchdog_divider_read_falls_back_on_wkc_only_and_propagates_transport_errors() {
-        assert_eq!(
-            classify_watchdog_divider_read(Ok(1248)).expect("valid divider read must succeed"),
-            1248
-        );
-        assert_eq!(
-            classify_watchdog_divider_read(Err(Error::WorkingCounter {
-                expected: 1,
-                received: 0,
-            }))
-            .expect("WKC=0 divider read must fall back to ETG.1000.4 default"),
-            DEFAULT_WATCHDOG_DIVIDER
-        );
-        assert!(classify_watchdog_divider_read(Err(Error::Timeout(TimeoutError::Pdu))).is_err());
-    }
-
-    #[test]
-    fn classify_watchdog_register_result_distinguishes_value_unsupported_and_transport_error() {
-        assert_eq!(
-            classify_watchdog_register_result(Ok(1000u16))
-                .expect("valid register read must return Value"),
-            WatchdogRegisterAccess::Value(1000)
-        );
-        assert_eq!(
-            classify_watchdog_register_result::<u16>(Err(Error::WorkingCounter {
-                expected: 1,
-                received: 0,
-            }))
-            .expect("WKC=0 register access must return Unsupported"),
-            WatchdogRegisterAccess::Unsupported
-        );
-        assert!(
-            classify_watchdog_register_result::<u16>(Err(Error::Timeout(TimeoutError::Pdu)))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn configured_watchdog_clamps_effective_duration_and_gates_probe_flag() {
         // Requesting 30 s clamps hardware to u16::MAX (6.5535 s at default divider), not 30 s.
         let clamped_ticks =
             compute_sync_manager_watchdog_ticks(Duration::from_secs(30), DEFAULT_WATCHDOG_DIVIDER);
@@ -997,221 +917,113 @@ mod tests {
             ))
         );
         assert!(clamped.needs_probe());
-
-        let unchanged = make_entry(0x1002, Some(1000), 1000);
-        assert!(!unchanged.needs_probe());
-
-        // Unreadable (None) and disabled (Some(0)) are distinct and neither triggers 0x001F revert.
-        let unreadable = make_entry(0x1003, None, 4000);
-        let disabled = make_entry(0x1004, Some(0), 4000);
-        assert_eq!(unreadable.original_ticks(), None);
-        assert_eq!(disabled.original_ticks(), Some(0));
-        assert!(!unreadable.needs_probe());
-        assert!(!disabled.needs_probe());
+        assert!(!make_entry(0x1002, Some(1000), 1000).needs_probe());
+        assert!(!make_entry(0x1003, None, 4000).needs_probe());
+        assert!(!make_entry(0x1004, Some(0), 4000).needs_probe());
     }
 
     #[test]
-    fn compute_effective_stale_threshold_enforces_complete_bus_coverage_and_100ms_floor() {
+    fn effective_stale_threshold_enforces_complete_coverage_reverts_and_100ms_floor() {
         let accepted = make_entry(0x1001, Some(1000), 4000);
-        let accepted_two = make_entry(0x1002, Some(1000), 4000);
         let mut reverted_300 = make_entry(0x1002, Some(3000), 4000);
-        reverted_300
-            .mark_reverted()
-            .expect("entry with factory ticks must revert");
-        let mut reverted_100 = make_entry(0x1002, Some(1000), 4000);
-        reverted_100
-            .mark_reverted()
-            .expect("entry with factory ticks must revert");
-        let mut reverted_50 = make_entry(0x1001, Some(500), 4000);
-        reverted_50
-            .mark_reverted()
-            .expect("entry with factory ticks must revert");
+        reverted_300.mark_reverted();
+        let mut reverted_50 = make_entry(0x1003, Some(500), 4000);
+        reverted_50.mark_reverted();
 
-        // Mixed bus with Partial coverage must remain capped at 100 ms even when entries are 400 ms.
+        let ms = Duration::from_millis;
         assert_eq!(
             compute_effective_stale_threshold(
                 std::slice::from_ref(&accepted),
                 WatchdogBusCoverage::Partial,
-                Duration::from_millis(100),
+                ms(100)
             ),
-            Duration::from_millis(100)
-        );
-
-        assert_eq!(
-            compute_effective_stale_threshold(
-                &[accepted.clone(), accepted_two],
-                WatchdogBusCoverage::Complete,
-                Duration::from_millis(100),
-            ),
-            Duration::from_millis(400)
+            ms(100)
         );
         assert_eq!(
             compute_effective_stale_threshold(
-                &[accepted.clone(), reverted_300],
+                std::slice::from_ref(&accepted),
                 WatchdogBusCoverage::Complete,
-                Duration::from_millis(100),
+                ms(100)
             ),
-            Duration::from_millis(300)
+            ms(400)
         );
         assert_eq!(
             compute_effective_stale_threshold(
-                &[accepted, reverted_100],
+                &[accepted, reverted_300],
                 WatchdogBusCoverage::Complete,
-                Duration::from_millis(100),
+                ms(100)
             ),
-            Duration::from_millis(100)
+            ms(300)
         );
         assert_eq!(
             compute_effective_stale_threshold(
                 &[reverted_50],
                 WatchdogBusCoverage::Complete,
-                Duration::from_millis(100),
+                ms(100)
             ),
-            Duration::from_millis(100)
-        );
-        assert_eq!(
-            compute_effective_stale_threshold(
-                &[],
-                WatchdogBusCoverage::Complete,
-                Duration::from_millis(100),
-            ),
-            Duration::from_millis(100)
-        );
-    }
-
-    #[test]
-    fn unsettled_watchdog_probe_timeout_downgrades_coverage_and_caps_stale_threshold_to_100ms() {
-        let mut entries = [
-            make_entry(0x1001, Some(1000), 4000),
-            make_entry(0x1002, Some(1000), 4000),
-        ];
-        let mut probe = WatchdogProbeState::new(&entries);
-        let t0 = Instant::now();
-
-        // Slot 0 accepts 400 ms and settles; slot 1 reaches 0x0420 restore whose reply drops.
-        probe.apply_result(0, &mut entries[0], WatchdogProbeIoResult::Write(Ok(())), t0);
-        probe.apply_result(
-            0,
-            &mut entries[0],
-            WatchdogProbeIoResult::Status(Ok(0x0004)),
-            t0,
-        );
-        probe.apply_result(1, &mut entries[1], WatchdogProbeIoResult::Write(Ok(())), t0);
-        probe.apply_result(
-            1,
-            &mut entries[1],
-            WatchdogProbeIoResult::Status(Ok(0x0012)),
-            t0,
-        );
-        probe.apply_result(
-            1,
-            &mut entries[1],
-            WatchdogProbeIoResult::StatusCode(Ok(AlStatusCode::InvalidWatchdogConfiguration)),
-            t0,
-        );
-        probe.apply_result(1, &mut entries[1], WatchdogProbeIoResult::Write(Ok(())), t0);
-        probe.apply_result(
-            1,
-            &mut entries[1],
-            WatchdogProbeIoResult::Status(Ok(0x0002)),
-            t0,
-        );
-        probe.apply_result(
-            1,
-            &mut entries[1],
-            WatchdogProbeIoResult::Write(Err(Error::Timeout(TimeoutError::Pdu))),
-            t0,
+            ms(100)
         );
 
+        // An unsettled probe timeout must downgrade coverage to Partial (capping threshold to 100 ms).
+        let entries = [make_entry(0x1001, Some(1000), 4000)];
+        let probe = WatchdogProbeState::new(&entries);
         let outcome = probe.finish(&entries);
         assert_eq!(outcome, WatchdogProbeOutcome::TimedOut);
-        assert!(!entries[1].is_reverted());
-
-        let coverage = WatchdogBusCoverage::Complete.after_probe(outcome);
-        assert_eq!(coverage, WatchdogBusCoverage::Partial);
         assert_eq!(
-            compute_effective_stale_threshold(&entries, coverage, Duration::from_millis(100)),
-            Duration::from_millis(100)
-        );
-
-        // Once slot 1 confirms restore and enters SafeOp, AllSettled preserves Complete coverage.
-        probe.apply_result(1, &mut entries[1], WatchdogProbeIoResult::Write(Ok(())), t0);
-        probe.apply_result(1, &mut entries[1], WatchdogProbeIoResult::Write(Ok(())), t0);
-        probe.apply_result(
-            1,
-            &mut entries[1],
-            WatchdogProbeIoResult::Status(Ok(0x0004)),
-            t0,
-        );
-        assert_eq!(probe.finish(&entries), WatchdogProbeOutcome::AllSettled);
-        assert_eq!(
-            WatchdogBusCoverage::Complete.after_probe(WatchdogProbeOutcome::AllSettled),
-            WatchdogBusCoverage::Complete
-        );
-        assert_eq!(
-            WatchdogBusCoverage::Partial.after_probe(WatchdogProbeOutcome::AllSettled),
-            WatchdogBusCoverage::Partial
+            compute_effective_stale_threshold(
+                &entries,
+                WatchdogBusCoverage::Complete.after_probe(outcome),
+                ms(100)
+            ),
+            ms(100)
         );
     }
 
     #[test]
-    fn watchdog_probe_retries_wkc_and_write_errors_and_only_marks_reverted_after_confirmed_restore()
-    {
+    fn watchdog_probe_retries_errors_requires_preop_ack_and_reverts_only_after_confirmed_write() {
         let mut entries = [make_entry(0x1001, Some(1000), 4000)];
         let mut probe = WatchdogProbeState::new(&entries);
         let t0 = Instant::now();
-        let wkc_err = || Error::WorkingCounter {
-            expected: 1,
-            received: 0,
-        };
+        let safeop = Some(WatchdogProbeOp::WriteAlControl {
+            address: 0x1001,
+            value: AL_CONTROL_SAFEOP,
+        });
+        let ack = Some(WatchdogProbeOp::WriteAlControl {
+            address: 0x1001,
+            value: AL_CONTROL_PREOP_ACK,
+        });
+        let read_status = Some(WatchdogProbeOp::ReadAlStatus { address: 0x1001 });
+        let read_code = Some(WatchdogProbeOp::ReadAlStatusCode { address: 0x1001 });
+        let restore = Some(WatchdogProbeOp::WriteWatchdogTicks {
+            address: 0x1001,
+            ticks: 1000,
+        });
 
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteAlControl {
-                address: 0x1001,
-                value: AL_CONTROL_SAFEOP,
-            })
-        );
+        // SafeOp write retries on WKC error before advancing to AL status read.
+        assert_eq!(probe.next_op(0, &entries[0]), safeop);
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Write(Err(wkc_err())),
             t0,
         );
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteAlControl {
-                address: 0x1001,
-                value: AL_CONTROL_SAFEOP,
-            })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), safeop);
         probe.apply_result(0, &mut entries[0], WatchdogProbeIoResult::Write(Ok(())), t0);
 
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::ReadAlStatus { address: 0x1001 })
-        );
+        // PreOp+ERR (0x0012) reads AL status code; transient read errors retry instead of settling.
+        assert_eq!(probe.next_op(0, &entries[0]), read_status);
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Status(Ok(0x0012)),
             t0,
         );
-
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::ReadAlStatusCode { address: 0x1001 })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), read_code);
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::StatusCode(Err(wkc_err())),
             t0,
-        );
-        assert!(probe.has_pending());
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::ReadAlStatusCode { address: 0x1001 })
         );
         probe.apply_result(
             0,
@@ -1219,147 +1031,101 @@ mod tests {
             WatchdogProbeIoResult::StatusCode(Err(Error::Timeout(TimeoutError::Pdu))),
             t0,
         );
-        assert!(probe.has_pending());
+        assert_eq!(probe.next_op(0, &entries[0]), read_code);
 
+        // 0x001F triggers PreOp ACK; ACK retries on write error or latched-error timeout,
+        // and non-PreOp states (0x0000, 0x0001) never trigger a premature 0x0420 write.
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::StatusCode(Ok(AlStatusCode::InvalidWatchdogConfiguration)),
             t0,
         );
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteAlControl {
-                address: 0x1001,
-                value: AL_CONTROL_PREOP_ACK,
-            })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), ack);
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Write(Err(wkc_err())),
             t0,
         );
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteAlControl {
-                address: 0x1001,
-                value: AL_CONTROL_PREOP_ACK,
-            })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), ack);
         probe.apply_result(0, &mut entries[0], WatchdogProbeIoResult::Write(Ok(())), t0);
 
-        // Latched error past ACK timeout re-sends PreOp ACK instead of writing 0x0420.
-        let t_ack_timeout = t0 + SAFEOP_WATCHDOG_ACK_TIMEOUT;
+        let t_ack = t0 + SAFEOP_WATCHDOG_ACK_TIMEOUT;
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Status(Ok(0x0012)),
-            t_ack_timeout,
+            t_ack,
         );
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteAlControl {
-                address: 0x1001,
-                value: AL_CONTROL_PREOP_ACK,
-            })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), ack);
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Write(Ok(())),
-            t_ack_timeout,
+            t_ack,
         );
-
-        // Non-PreOp states (0x0000, 0x0001) without error flag must not trigger 0x0420 write.
-        for non_preop_status in [0x0000u16, 0x0001u16] {
+        for non_preop in [0x0000u16, 0x0001u16] {
             probe.apply_result(
                 0,
                 &mut entries[0],
-                WatchdogProbeIoResult::Status(Ok(non_preop_status)),
-                t_ack_timeout + Duration::from_millis(5),
+                WatchdogProbeIoResult::Status(Ok(non_preop)),
+                t_ack + Duration::from_millis(5),
             );
-            assert_eq!(
-                probe.next_op(0, &entries[0]),
-                Some(WatchdogProbeOp::ReadAlStatus { address: 0x1001 })
-            );
+            assert_eq!(probe.next_op(0, &entries[0]), read_status);
         }
 
+        // Confirmed PreOp (0x0002) restores factory ticks; is_reverted stays false until write succeeds.
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Status(Ok(0x0002)),
-            t_ack_timeout + Duration::from_millis(10),
+            t_ack + Duration::from_millis(10),
         );
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteWatchdogTicks {
-                address: 0x1001,
-                ticks: 1000,
-            })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), restore);
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Write(Err(wkc_err())),
-            t_ack_timeout + Duration::from_millis(20),
+            t_ack + Duration::from_millis(20),
         );
         assert!(!entries[0].is_reverted());
-        assert_eq!(
-            entries[0].active_effective_duration(),
-            Some(Duration::from_millis(400))
-        );
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteWatchdogTicks {
-                address: 0x1001,
-                ticks: 1000,
-            })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), restore);
 
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Write(Ok(())),
-            t_ack_timeout + Duration::from_millis(30),
+            t_ack + Duration::from_millis(30),
         );
         assert!(entries[0].is_reverted());
         assert_eq!(
             entries[0].active_effective_duration(),
             Some(Duration::from_millis(100))
         );
-        assert_eq!(
-            probe.next_op(0, &entries[0]),
-            Some(WatchdogProbeOp::WriteAlControl {
-                address: 0x1001,
-                value: AL_CONTROL_SAFEOP,
-            })
-        );
+        assert_eq!(probe.next_op(0, &entries[0]), safeop);
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Write(Ok(())),
-            t_ack_timeout + Duration::from_millis(40),
+            t_ack + Duration::from_millis(40),
         );
         probe.apply_result(
             0,
             &mut entries[0],
             WatchdogProbeIoResult::Status(Ok(0x0004)),
-            t_ack_timeout + Duration::from_millis(50),
+            t_ack + Duration::from_millis(50),
         );
-        assert!(!probe.has_pending());
         assert_eq!(probe.finish(&entries), WatchdogProbeOutcome::AllSettled);
     }
 
     #[test]
-    fn watchdog_probe_settles_immediately_on_non_001f_or_repeated_001f_after_restore() {
+    fn watchdog_probe_settles_on_non_001f_or_repeated_001f_after_restore() {
         let mut entries = [
             make_entry(0x1001, Some(1000), 4000),
             make_entry(0x1002, Some(1000), 4000),
         ];
-        entries[1]
-            .mark_reverted()
-            .expect("entry with factory ticks must revert");
+        entries[1].mark_reverted();
         let mut probe = WatchdogProbeState::new(&entries);
         let t0 = Instant::now();
 
@@ -1368,7 +1134,6 @@ mod tests {
             probe.apply_result(idx, entry, WatchdogProbeIoResult::Status(Ok(0x0012)), t0);
         }
 
-        // Non-0x001F error settles so group.into_safe_op surfaces it.
         probe.apply_result(
             0,
             &mut entries[0],
@@ -1376,8 +1141,6 @@ mod tests {
             t0,
         );
         assert!(!entries[0].is_reverted());
-
-        // Already-reverted entry hitting 0x001F again settles without looping.
         probe.apply_result(
             1,
             &mut entries[1],

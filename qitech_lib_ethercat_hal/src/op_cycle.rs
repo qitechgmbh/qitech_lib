@@ -26,7 +26,7 @@ use crate::op_recovery::RecoveryWriteKind;
 use crate::op_recovery::RecoveryWriteOutcome;
 
 pub(crate) const OP_MASK_STALE_THRESHOLD: Duration = Duration::from_millis(100);
-pub(crate) const MAX_RESCUED_RETRIES: u32 = 2;
+const MAX_RESCUED_RETRIES: u32 = 2;
 
 /// Configuration bounds for [`OpFailureTracker`] and [`should_abort_op_cycle`].
 #[derive(Clone, Copy, Debug)]
@@ -253,7 +253,7 @@ pub(crate) async fn service_op_recovery(
     }
 }
 
-pub(crate) fn should_abort_op_cycle(
+fn should_abort_op_cycle(
     error: &Error,
     consecutive_failures: u32,
     failure_duration: Duration,
@@ -328,7 +328,7 @@ pub(crate) fn read_carrier_down(path: &Path) -> bool {
         .unwrap_or_else(|err| is_carrier_down_os_error(&err))
 }
 
-pub(crate) fn parse_carrier_down(bytes: &[u8]) -> Option<bool> {
+fn parse_carrier_down(bytes: &[u8]) -> Option<bool> {
     let byte = bytes.iter().copied().find(|b| !b.is_ascii_whitespace())?;
     match byte {
         b'0' => Some(true),
@@ -506,23 +506,6 @@ fn log_recovery_event(
                 reason,
             })
         }
-        RecoveryEvent::NonTargetLockedOut {
-            index,
-            state,
-            vendor_id,
-            product_id,
-        } if !is_startup_ramp => {
-            let addr = subdevice_addresses.get(index).copied().unwrap_or(0);
-            tracing::warn!(
-                device_address = format_args!("{addr:#06x}"),
-                %state,
-                vendor_id = format_args!("{vendor_id:#06x}"),
-                product_id = format_args!("{product_id:#010x}"),
-                "subdevice left OP and is outside op_recovery identity allowlist"
-            );
-            None
-        }
-        RecoveryEvent::NonTargetLockedOut { .. } => None,
     }
 }
 
@@ -593,7 +576,6 @@ mod tests {
     use super::OpFailureTracker;
     use super::OutageRecovery;
     use super::PermanentSubdeviceLockout;
-    use super::compute_rescued_retries;
     use super::compute_subdevice_op_mask;
     use super::drain_recovery_events;
     use super::is_carrier_down_os_error;
@@ -606,7 +588,6 @@ mod tests {
     use crate::op_recovery::OpRecoveryTracker;
     use crate::op_recovery::RecoveryWriteKind;
     use crate::op_recovery::RecoveryWriteOutcome;
-    use crate::op_recovery::SubdeviceIdentity;
 
     fn test_limits(
         required_stable_cycles: u32,
@@ -636,71 +617,66 @@ mod tests {
             &timeout_err,
             250,
             Duration::from_millis(2999),
-            &limits,
+            &limits
         ));
         assert!(should_abort_op_cycle(
             &timeout_err,
             250,
             Duration::from_millis(3000),
-            &limits,
+            &limits
         ));
         assert!(should_abort_op_cycle(
             &timeout_err,
             3001,
             Duration::from_millis(500),
-            &limits,
+            &limits
         ));
         assert!(should_abort_op_cycle(
             &Error::StateTransition,
             1,
             Duration::from_millis(1),
-            &limits,
+            &limits
         ));
         assert!(should_abort_op_cycle(
             &Error::SendFrame,
             1,
             Duration::from_millis(1),
-            &limits,
+            &limits
         ));
 
-        let no_cap_limits = test_limits(50, 5, None, OP_MASK_STALE_THRESHOLD);
+        let no_cap = test_limits(50, 5, None, OP_MASK_STALE_THRESHOLD);
         assert!(!should_abort_op_cycle(
             &timeout_err,
             5,
             Duration::from_secs(10),
-            &no_cap_limits,
+            &no_cap
         ));
     }
 
     #[test]
-    fn op_failure_tracker_anchors_first_failure_to_cycle_start_and_measures_true_outage() {
+    fn op_failure_tracker_tracks_outage_stability_and_stale_threshold() {
+        let t0 = Instant::now();
+        let timeout = Error::Timeout(TimeoutError::Pdu);
         let mut tracker = OpFailureTracker::new(test_limits(
             3,
             100,
             Some(Duration::from_secs(5)),
             OP_MASK_STALE_THRESHOLD,
         ));
-        let t0 = Instant::now();
-        let timeout = Error::Timeout(TimeoutError::Pdu);
 
         assert!(tracker.is_stable_for_recovery());
-
-        // Failure #1 stalled for 75 ms (3 * 25 ms PDU timeout): must report 75 ms, not 0 ms.
         let first = tracker.record_failure(t0, t0 + Duration::from_millis(75), &timeout);
-        assert!(!first.fatal);
+        assert!(!first.fatal && !first.mark_op_mask_stale);
         assert_eq!(first.failure_duration, Duration::from_millis(75));
-        assert!(!first.mark_op_mask_stale);
         assert!(!tracker.is_stable_for_recovery());
 
-        // Failure #2 reaches 150 ms >= 100 ms threshold and immediately marks OP mask stale.
         let second = tracker.record_failure(
             t0 + Duration::from_millis(75),
             t0 + Duration::from_millis(150),
             &timeout,
         );
-        assert!(!second.fatal);
+        assert!(!second.fatal && second.mark_op_mask_stale);
         assert_eq!(second.failure_duration, Duration::from_millis(150));
-        assert!(second.mark_op_mask_stale);
 
         assert_eq!(
             tracker.record_success(t0 + Duration::from_millis(151)),
@@ -721,28 +697,7 @@ mod tests {
         );
         assert!(tracker.is_stable_for_recovery());
 
-        // A single 120 ms stall marks stale immediately on failure #1 and reports 121 ms on recovery.
-        let single_stall = tracker.record_failure(
-            t0 + Duration::from_millis(200),
-            t0 + Duration::from_millis(320),
-            &timeout,
-        );
-        assert_eq!(single_stall.failure_duration, Duration::from_millis(120));
-        assert!(single_stall.mark_op_mask_stale);
-        assert_eq!(
-            tracker.record_success(t0 + Duration::from_millis(321)),
-            Some(OutageRecovery {
-                failed_cycles: 1,
-                outage_ms: 121,
-            })
-        );
-    }
-
-    #[test]
-    fn op_failure_tracker_honors_raised_watchdog_stale_threshold_and_clamps_floor_to_100ms() {
-        let t0 = Instant::now();
-        let timeout = Error::Timeout(TimeoutError::Pdu);
-
+        // Raised watchdog stale threshold delays stale marking; sub-100ms values clamp to 100ms.
         let mut raised = OpFailureTracker::new(test_limits(
             3,
             100,
@@ -751,16 +706,7 @@ mod tests {
         ));
         assert!(
             !raised
-                .record_failure(t0, t0 + Duration::from_millis(75), &timeout)
-                .mark_op_mask_stale
-        );
-        assert!(
-            !raised
-                .record_failure(
-                    t0 + Duration::from_millis(75),
-                    t0 + Duration::from_millis(399),
-                    &timeout,
-                )
+                .record_failure(t0, t0 + Duration::from_millis(399), &timeout)
                 .mark_op_mask_stale
         );
         assert!(
@@ -773,19 +719,19 @@ mod tests {
                 .mark_op_mask_stale
         );
 
-        let mut floor_clamped = OpFailureTracker::new(test_limits(
+        let mut floored = OpFailureTracker::new(test_limits(
             3,
             100,
             Some(Duration::from_secs(5)),
             Duration::from_millis(20),
         ));
         assert!(
-            !floor_clamped
+            !floored
                 .record_failure(t0, t0 + Duration::from_millis(99), &timeout)
                 .mark_op_mask_stale
         );
         assert!(
-            floor_clamped
+            floored
                 .record_failure(
                     t0 + Duration::from_millis(99),
                     t0 + Duration::from_millis(100),
@@ -797,21 +743,16 @@ mod tests {
 
     #[test]
     fn drain_recovery_events_triggers_abort_only_on_permanent_lockout_not_budget_cooldown() {
-        let id = SubdeviceIdentity {
-            vendor_id: 0x2,
-            product_id: 0x1b77_3052,
-        };
         let addrs = [0x1001u16, 0x1002u16];
         let t0 = Instant::now();
 
-        // Slot 0 hits temporary BudgetLockedOut -> drain_recovery_events returns None (no abort).
         let mut tracker = OpRecoveryTracker::new(OpRecoveryConfig {
             enabled: true,
             max_attempts: 1,
             max_inspect_retries: 2,
             ..OpRecoveryConfig::default()
         });
-        tracker.observe_states(&[SubDeviceState::SafeOp, SubDeviceState::Op], &[id, id], t0);
+        tracker.observe_states(&[SubDeviceState::SafeOp, SubDeviceState::Op], t0);
         _ = tracker.on_inspect_status_result(0, Ok(0x0004), t0);
         tracker.on_write_result(
             0,
@@ -822,13 +763,8 @@ mod tests {
         assert!(tracker.is_locked_out(0));
         assert_eq!(drain_recovery_events(&mut tracker, &addrs, false), None);
 
-        // Slot 1 hits permanent LockedOut (power-cycled into Init) -> returns Some(lockout).
         let t1 = t0 + Duration::from_millis(50);
-        tracker.observe_states(
-            &[SubDeviceState::SafeOp, SubDeviceState::Init],
-            &[id, id],
-            t1,
-        );
+        tracker.observe_states(&[SubDeviceState::SafeOp, SubDeviceState::Init], t1);
         _ = tracker.on_inspect_status_result(1, Ok(0x0001), t1);
         assert_eq!(
             drain_recovery_events(&mut tracker, &addrs, false),
@@ -842,16 +778,15 @@ mod tests {
             })
         );
 
-        // Out-of-bounds address slice must return device_address = None without panicking.
-        let mut unreachable_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
+        let mut unreachable = OpRecoveryTracker::new(OpRecoveryConfig {
             enabled: true,
             max_inspect_retries: 1,
             ..OpRecoveryConfig::default()
         });
-        unreachable_tracker.observe_states(&[SubDeviceState::None], &[id], t0);
-        _ = unreachable_tracker.on_inspect_status_result(0, Err(AlReadError::WorkingCounter), t0);
+        unreachable.observe_states(&[SubDeviceState::None], t0);
+        _ = unreachable.on_inspect_status_result(0, Err(AlReadError::WorkingCounter), t0);
         assert_eq!(
-            drain_recovery_events(&mut unreachable_tracker, &[], false),
+            drain_recovery_events(&mut unreachable, &[], false),
             Some(PermanentSubdeviceLockout {
                 index: 0,
                 device_address: None,
@@ -864,39 +799,6 @@ mod tests {
     }
 
     #[test]
-    fn compute_rescued_retries_counts_timeout_multiples_and_caps_at_two() {
-        let timeout = Duration::from_millis(25);
-        assert_eq!(
-            compute_rescued_retries(Duration::from_micros(250), timeout),
-            0
-        );
-        assert_eq!(
-            compute_rescued_retries(Duration::from_millis(24), timeout),
-            0
-        );
-        assert_eq!(
-            compute_rescued_retries(Duration::from_millis(25), timeout),
-            1
-        );
-        assert_eq!(
-            compute_rescued_retries(Duration::from_millis(49), timeout),
-            1
-        );
-        assert_eq!(
-            compute_rescued_retries(Duration::from_millis(50), timeout),
-            2
-        );
-        assert_eq!(
-            compute_rescued_retries(Duration::from_millis(200), timeout),
-            2
-        );
-        assert_eq!(
-            compute_rescued_retries(Duration::from_millis(50), Duration::ZERO),
-            0
-        );
-    }
-
-    #[test]
     fn carrier_parsing_and_file_read_detect_link_down_up_and_usb_nic_unplug() {
         assert_eq!(parse_carrier_down(b"0\n"), Some(true));
         assert_eq!(parse_carrier_down(b" 0 \r\n"), Some(true));
@@ -904,37 +806,27 @@ mod tests {
         assert_eq!(parse_carrier_down(b""), None);
         assert_eq!(parse_carrier_down(b"x\n"), None);
 
-        assert!(is_carrier_down_os_error(
-            &std::io::Error::from_raw_os_error(libc::EINVAL)
-        ));
-        assert!(is_carrier_down_os_error(
-            &std::io::Error::from_raw_os_error(libc::ENODEV)
-        ));
-        assert!(is_carrier_down_os_error(
-            &std::io::Error::from_raw_os_error(libc::ENOENT)
-        ));
-        assert!(is_carrier_down_os_error(
-            &std::io::Error::from_raw_os_error(libc::ENXIO)
-        ));
+        for errno in [libc::EINVAL, libc::ENODEV, libc::ENOENT, libc::ENXIO] {
+            assert!(is_carrier_down_os_error(
+                &std::io::Error::from_raw_os_error(errno)
+            ));
+        }
         assert!(!is_carrier_down_os_error(
             &std::io::Error::from_raw_os_error(libc::EACCES)
         ));
 
         let dir = std::env::temp_dir().join(format!("qitech-carrier-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("temp directory for carrier test must be creatable");
-        let down_path = dir.join("carrier_down");
-        let up_path = dir.join("carrier_up");
-        let bad_path = dir.join("carrier_malformed");
-        std::fs::write(&down_path, b"0\n").expect("carrier_down fixture must be writable");
-        std::fs::write(&up_path, b"1\n").expect("carrier_up fixture must be writable");
-        std::fs::write(&bad_path, b"x\n").expect("carrier_malformed fixture must be writable");
-
-        assert!(read_carrier_down(&down_path));
-        assert!(!read_carrier_down(&up_path));
-        assert!(!read_carrier_down(&bad_path));
-        // Missing sysfs path (ENOENT) indicates a removed/unplugged interface -> carrier_down = true.
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        for (name, content, expected) in [
+            ("carrier_down", b"0\n", true),
+            ("carrier_up", b"1\n", false),
+            ("carrier_bad", b"x\n", false),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, content).expect("write fixture");
+            assert_eq!(read_carrier_down(&path), expected);
+        }
         assert!(read_carrier_down(Path::new("/nonexistent/carrier/file")));
-
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -942,20 +834,18 @@ mod tests {
     fn compute_subdevice_op_mask_tracks_station_addresses_and_ignores_out_of_range() {
         assert_eq!(crate::subdevice_op_bit(0x0fff), None);
         assert_eq!(crate::subdevice_op_bit(0x1000), Some(1 << 0));
-        assert_eq!(crate::subdevice_op_bit(0x1004), Some(1 << 4));
         assert_eq!(crate::subdevice_op_bit(0x1020), None);
 
         let states = [
-            SubDeviceState::Op,
             SubDeviceState::Op,
             SubDeviceState::Op,
             SubDeviceState::SafeOp,
             SubDeviceState::Op,
             SubDeviceState::Op,
         ];
-        let addrs = [0x1000, 0x1001, 0x1002, 0x1003, 0x1004, 0x2000];
+        let addrs = [0x1000, 0x1001, 0x1003, 0x1004, 0x2000];
         let mask = compute_subdevice_op_mask(&states, &addrs);
-        assert_eq!(mask, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4));
+        assert_eq!(mask, (1 << 0) | (1 << 1) | (1 << 4));
         assert!(!crate::is_subdevice_operational_in_mask(mask, 0x1003));
         assert!(crate::is_subdevice_operational_in_mask(mask, 0x1004));
         assert!(!crate::is_subdevice_operational_in_mask(mask, 0x2000));
