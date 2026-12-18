@@ -20,8 +20,9 @@ use crate::{
 
 const MAX_REPORTS: usize = 32;
 
-/// With `RetryBehaviour::Count(0)` and a 30 ms PDU timeout, a dead bus would otherwise stall
-/// the state machine for seconds.
+/// With `RetryBehaviour::Count(2)` (`PDU_RETRY_COUNT`) and the default 25 ms PDU timeout
+/// (up to 75 ms per unreachable subdevice), a dead bus would otherwise stall the state machine
+/// for seconds.
 const SNAPSHOT_DEADLINE: Duration = Duration::from_millis(500);
 
 /// First configured station address ethercrab hands out; the rest are contiguous from here.
@@ -261,7 +262,7 @@ async fn read_one_al_status(
 /// Read `(AlStatus, AlStatusCode)` from every known subdevice.
 ///
 /// Works in any master state, and after a group-consuming transition has dropped the group.
-/// Devices not reached before [`SNAPSHOT_DEADLINE`] are reported unreachable, not omitted.
+/// Devices not reached before `SNAPSHOT_DEADLINE` are reported unreachable, not omitted.
 pub async fn read_al_statuses(
     maindevice: &MainDevice<'_>,
     devices: &[(u16, String)],

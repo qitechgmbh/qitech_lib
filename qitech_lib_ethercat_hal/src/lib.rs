@@ -10,6 +10,7 @@ pub(crate) mod ethercrab_impl;
 pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
+mod op_cycle;
 pub mod pdo;
 pub mod sdo;
 pub mod shared_config;
@@ -20,8 +21,8 @@ use ethercrab::PduStorage;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,15 +35,19 @@ use crate::device::Module;
 pub use bitvec;
 pub use qitech_lib_ethercat_hal_derive::{EthercatDevice, PdoObject, RxPdo, TxPdo};
 
+const OP_ERROR_CHANNEL_CAPACITY: usize = 256;
+
 #[derive(Debug, Clone)]
 pub enum OpCycleFailure {
     /// `tx_rx` returned an error
     TxRx(ethercrab::error::Error),
+    /// `tx_rx` succeeded after one or more internal PDU retries (`elapsed >= pdu_timeout`).
+    RescuedRetry,
     /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
     TxRxThreadExited(String),
 }
 
-/// Sent to the client for every failed `tx_rx` in OP.
+/// Sent to the client for every failed or retry-rescued `tx_rx` in OP.
 #[derive(Debug, Clone)]
 pub struct OpCycleError {
     /// Value of the cycle counter when the failure happened
@@ -50,8 +55,14 @@ pub struct OpCycleError {
     pub failure: OpCycleFailure,
     /// Failures in a row, including this one. Reset by the next successful cycle.
     pub consecutive_failures: u32,
+    /// Wall-clock duration since the start of the current consecutive failure streak.
+    pub failure_duration: Duration,
     /// The controller stops after sending this error
     pub fatal: bool,
+    /// Internal PDU retries rescued within a cycle that still returned `Ok` (`0` for hard failures).
+    pub rescued_retries: u32,
+    /// `true` when `/sys/class/net/<iface>/carrier` reported link-down for this cycle.
+    pub carrier_down: bool,
 }
 
 // A global, lazily-initialized Runtime
@@ -73,6 +84,18 @@ pub const MAX_SUBDEVICES: usize = 32;
 pub const MAX_PDU_DATA: usize = PduStorage::element_size(512);
 pub const MAX_FRAMES: usize = 32;
 pub const PDI_LEN: usize = 1024;
+pub(crate) const BASE_SUBDEVICE_ADDRESS: u16 = 0x1000;
+
+pub(crate) fn subdevice_op_bit(device_address: u16) -> Option<u32> {
+    const { assert!(MAX_SUBDEVICES <= 32) };
+    let idx = usize::from(device_address.checked_sub(BASE_SUBDEVICE_ADDRESS)?);
+    (idx < MAX_SUBDEVICES).then(|| 1u32 << idx)
+}
+
+/// Checks whether `device_address` is operational in a snapshot read via `subdevice_op_mask`.
+pub fn is_subdevice_operational_in_mask(mask: u32, device_address: u16) -> bool {
+    subdevice_op_bit(device_address).is_some_and(|bit| (mask & bit) != 0)
+}
 
 static PDU_STORAGE: PduStorage<MAX_FRAMES, MAX_PDU_DATA> = PduStorage::new();
 pub struct EtherCATController<C, P>
@@ -88,6 +111,7 @@ where
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     state: Arc<AtomicU8>,
     all_subdevices_operational: Arc<AtomicBool>,
+    subdevice_op_mask: Arc<AtomicU32>,
     inputs_ready: Arc<AtomicBool>,
     dc_system_time_ns: Arc<AtomicU64>,
     current_config: MasterConfiguration,
@@ -98,8 +122,10 @@ where
     /// `ChangeState`/`Shutdown` the current arm cannot honour.
     diagnostic_channel: Receiver<DiagnosticRequest>,
     transition_log: TransitionLog,
-    /// Reports failed `tx_rx` cycles in OP to the application
-    op_error_tx: Sender<OpCycleError>,
+    /// Bounded non-blocking channel reporting failed/retried `tx_rx` cycles in OP to the client
+    op_error_tx: SyncSender<OpCycleError>,
+    /// Elapsed failure duration before cached OP masks are cleared to stale
+    op_mask_stale_threshold: Duration,
     /// Set once the TX/RX thread is spawned on the transition out of Init
     tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     input_producer: P,
@@ -125,9 +151,10 @@ where
         state: Arc<AtomicU8>,
         subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
         all_subdevices_operational: Arc<AtomicBool>,
+        subdevice_op_mask: Arc<AtomicU32>,
         inputs_ready: Arc<AtomicBool>,
         transition_log: TransitionLog,
-        op_error_tx: Sender<OpCycleError>,
+        op_error_tx: SyncSender<OpCycleError>,
     ) -> Self {
         Self {
             cycle,
@@ -142,11 +169,13 @@ where
             diagnostic_channel,
             transition_log,
             op_error_tx,
+            op_mask_stale_threshold: op_cycle::OP_MASK_STALE_THRESHOLD,
             tx_rx_thread: None,
             input_producer: input,
             output_consumer: output,
             current_config: config,
             all_subdevices_operational,
+            subdevice_op_mask,
             dc_system_time_ns,
             inputs_ready,
         }
@@ -271,6 +300,7 @@ where
     state: Arc<AtomicU8>,
     subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>>,
     all_op: Arc<AtomicBool>,
+    subdevice_op_mask: Arc<AtomicU32>,
     dc_sys_time: Arc<AtomicU64>,
     inputs_ready: Arc<AtomicBool>,
     transition_log: TransitionLog,
@@ -289,6 +319,10 @@ where
 
     pub fn check_all_op(&self) -> bool {
         self.all_op.load(Relaxed)
+    }
+
+    pub fn subdevice_op_mask(&self) -> u32 {
+        self.subdevice_op_mask.load(Relaxed)
     }
 
     pub fn get_dc_sys_time_ns(&self) -> u64 {
@@ -312,7 +346,7 @@ where
     }
 
     pub fn get_current_cycle(&self) -> u64 {
-        self.cycle.load(Relaxed)
+        self.cycle.load(Ordering::Acquire)
     }
 
     pub fn get_cycle_time_us(&self) -> u64 {
@@ -401,6 +435,10 @@ where
 
     pub fn check_all_op(&self) -> bool {
         self.app_handle.check_all_op()
+    }
+
+    pub fn subdevice_op_mask(&self) -> u32 {
+        self.app_handle.subdevice_op_mask()
     }
 
     /// Next `tx_rx` failure reported by the controller in OP, if any. Doesn't block.
@@ -877,11 +915,21 @@ pub struct MasterConfiguration {
     pub realtime_optimizations: Option<RtOptimizationConfig>,
     pub dc_config: DcConfiguration,
     pub wkc_mismatch_threshold: u32,
+    /// Maximum OP-ramp cycles to wait for all subdevices to reach `OP` before aborting startup.
+    /// Scales with `target_cycle_time_us` (default `10000` cycles = `10 s` at `1 ms`).
     pub op_ramp_grace_cycles: u32,
     /// Consecutive transient `tx_rx` failures (timeouts, garbled or late replies, no free
     /// frame slot) tolerated in OP. The next one stops the controller. Any other error, and
     /// the TX/RX thread stopping, stop it immediately.
     pub max_consecutive_tx_rx_failures: u32,
+    /// Optional wall-clock duration cap for consecutive transient `tx_rx` failures in OP.
+    /// When set, a failure streak aborts once `failure_duration >= max_consecutive_failure_duration`
+    /// (in addition to the `max_consecutive_tx_rx_failures` count cap).
+    pub max_consecutive_failure_duration: Option<Duration>,
+    /// Global EtherCrab PDU timeout used for all cyclic and non-cyclic exchanges (including
+    /// mailbox/SDO PDUs), paired with `RetryBehaviour::Count(2)` (up to `3 * pdu_timeout`
+    /// worst-case per exchange; default `25 ms` -> `75 ms`).
+    pub pdu_timeout: Duration,
 }
 
 impl Default for MasterConfiguration {
@@ -894,6 +942,8 @@ impl Default for MasterConfiguration {
             wkc_mismatch_threshold: 5,
             op_ramp_grace_cycles: 10000,
             max_consecutive_tx_rx_failures: 5,
+            max_consecutive_failure_duration: None,
+            pdu_timeout: Duration::from_millis(25),
         }
     }
 }
@@ -905,7 +955,7 @@ pub fn init_ethercat(
     use std::sync::atomic::AtomicU8;
     let (tx, rx) = mpsc::channel();
     let (diagnostic_tx, diagnostic_rx) = mpsc::channel();
-    let (op_error_tx, op_error_rx) = mpsc::channel();
+    let (op_error_tx, op_error_rx) = mpsc::sync_channel(OP_ERROR_CHANNEL_CAPACITY);
     let transition_log = TransitionLog::new();
     let mailbox = Arc::new(Mailbox {
         data: [0u8; ETHERCAT_TX_RX_SIZE].into(),
@@ -917,6 +967,7 @@ pub fn init_ethercat(
     let subdevice_count: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let state: Arc<AtomicU8> = Arc::new(AtomicU8::new(EtherCATState::NoInterface.into()));
     let all_op: Arc<AtomicBool> = Arc::new(AtomicBool::new(false));
+    let subdevice_op_mask: Arc<AtomicU32> = Arc::new(AtomicU32::new(0));
     let dc_sys_time: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
     let subdevices: Arc<Mutex<[MetaSubdevice; MAX_SUBDEVICES]>> =
         Arc::new(Mutex::new([MetaSubdevice::default(); MAX_SUBDEVICES]));
@@ -944,6 +995,7 @@ pub fn init_ethercat(
             state.clone(),
             subdevices.clone(),
             all_op.clone(),
+            subdevice_op_mask.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
             op_error_tx.clone(),
@@ -964,6 +1016,7 @@ pub fn init_ethercat(
             state.clone(),
             subdevices.clone(),
             all_op.clone(),
+            subdevice_op_mask.clone(),
             inputs_ready.clone(),
             transition_log.clone(),
             op_error_tx.clone(),
@@ -980,6 +1033,7 @@ pub fn init_ethercat(
         state,
         subdevices,
         all_op,
+        subdevice_op_mask,
         dc_sys_time,
         inputs_ready,
         transition_log,
