@@ -7,6 +7,7 @@ members = [
     "qitech_lib_ethercat_hal_devices",
     "qitech_lib_units",
     "qitech_lib_xtrem",
+    "ethercat_devices",
 ]
 
 [workspace.package]

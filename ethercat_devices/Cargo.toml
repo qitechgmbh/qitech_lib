@@ -1,0 +1,11 @@
+[package]
+name = "qitech_beckhoff_devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "High-level API for Beckhoff EtherCAT terminal process data."
+
+[dependencies]
+bitvec.workspace = true
+
+[lib]

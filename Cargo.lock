@@ -1018,6 +1018,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qitech_beckhoff_devices"
+version = "0.1.0"
+dependencies = [
+ "bitvec",
+]
+
+[[package]]
 name = "qitech_lib"
 version = "0.1.0"
 dependencies = [
