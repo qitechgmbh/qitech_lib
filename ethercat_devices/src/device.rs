@@ -52,7 +52,6 @@ pub struct DcClockMapping {
 /// Snapshot of the information known about the associated cycle.
 ///
 /// Information may be updated between invocations within the same cycle.
-/// Unavailable information is represented by `None`.
 #[derive(Debug, Clone, Copy)]
 pub struct CycleContext {
     /// Identifier of the associated cycle.
@@ -71,7 +70,17 @@ pub struct CycleContext {
     pub device_state: Option<AlState>,
 }
 
-/// A stateful EtherCAT device participating in cyclic PDO exchanges.
+/// An EtherCAT device participating in cyclic PDO exchanges.
+///
+/// Implementations may be stateless or stateful:
+///
+/// - Stateless implementations provide a view of the RxPDO and TxPDO
+///   data, as is typical for simple digital and analog I/O devices.
+/// - Stateful implementations maintain internal state and use cyclic
+///   PDO exchanges to issue commands, process acknowledgements, and
+///   track command execution. Rather than exposing process data directly,
+///   they provide a higher-level interface for issuing commands and
+///   querying their status.
 ///
 /// Communication directions are relative to the subordinate device:
 ///
@@ -135,31 +144,40 @@ pub struct CycleContext {
 /// device.post_tx(&ctx, Err(PdoExchangeError::Timeout));
 /// ```
 pub trait EthercatDevice {
-    /// Prepares outgoing process data and associated device state.
+    /// Populates outgoing process data with the current device state.
     ///
-    /// The initial contents of `pdo` are unspecified. Prepared data
-    /// must not be assumed to have been transmitted successfully.
+    /// The initial contents of `pdo` are unspecified.
+    ///
+    /// Prepared data must not be assumed to have been transmitted successfully.
+    /// Instead, the result of transmittion needs to be checked in [EthercatDevice::post_rx].
     fn pre_rx(&mut self, ctx: &CycleContext, pdo: &mut PdoBits);
 
     /// Processes the outcome of the RxPDO exchange.
     ///
-    /// Success does not fully imply command acceptance or execution.
-    /// Failure does not fully imply that the device did not receive the data.
+    /// Success does not imply command acceptance or execution.
+    /// Failure does not imply that the device did not receive the data.
+    /// In all cases however, the result should be used to update the internal
+    /// state as accurately as possible.
+    ///
+    /// If the device is stateless, i.e. it only represents a high-level view over
+    /// the Tx and Rx data, this method can be left empty.
     fn post_rx(
         &mut self,
         ctx: &CycleContext,
         result: Result<(), PdoExchangeError>,
-    );
+    ) {}
 
     /// Prepares device state for the upcoming TxPDO exchange.
-    fn pre_tx(&mut self, ctx: &CycleContext);
+    ///
+    /// If the device is stateless, i.e. it only represents a high-level view over
+    /// the Tx and Rx data, this method can be left empty.
+    fn pre_tx(&mut self, ctx: &CycleContext) {}
 
-    /// Processes the outcome of the TxPDO exchange.
+    /// Processes the outcome of the TxPDO exchange and update
+    /// internal state in accordance to the process data.
     ///
-    /// On success, provides validated incoming process data.
+    /// On successful exchanges, the incoming process data is passed.
     /// On failure, no process data is provided.
-    ///
-    /// Successful reception does not fully guarantee newly sampled values.
     fn post_tx(
         &mut self,
         ctx: &CycleContext,
