@@ -197,6 +197,10 @@ pub enum EthercatErr {
     /// The TX/RX thread stopped while in OP, so no frame goes out again.
     #[error("TX/RX thread stopped in OP: {0}")]
     TxRxThreadExited(String),
+    /// A subdevice entered permanent OP recovery lockout (e.g. power-cycled into Init/PreOp,
+    /// fatal AL status code, or unreachable across inspect retries) and requires bus re-init.
+    #[error("subdevice {device_address:#06x} permanently locked out of OP recovery: {reason}")]
+    SubdeviceLockedOut { device_address: u16, reason: String },
 }
 
 /// Any error of this crate.
