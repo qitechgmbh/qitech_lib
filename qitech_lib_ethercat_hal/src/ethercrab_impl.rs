@@ -276,6 +276,17 @@ impl ConfiguredWatchdog {
 
     fn mark_reverted(&mut self, observed_ticks: Option<u16>) -> Option<WatchdogRevertSummary> {
         let original = self.original_ticks?;
+        if let Some(observed) = observed_ticks
+            && observed != original
+        {
+            tracing::warn!(
+                device_address = self.device_address,
+                device_name = %self.name,
+                expected_ticks = original,
+                observed_ticks = observed,
+                "Post-restore 0x0420 read-back differed from pre-write watchdog ticks"
+            );
+        }
         let restored_ticks = observed_ticks.filter(|&t| t > 0).unwrap_or(original);
         let requested_ms = self.effective_duration.as_millis() as u64;
         let restored_duration = watchdog_ticks_to_duration(restored_ticks, self.divider);

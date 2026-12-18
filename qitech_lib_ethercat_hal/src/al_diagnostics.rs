@@ -20,8 +20,9 @@ use crate::{
 
 const MAX_REPORTS: usize = 32;
 
-/// With `RetryBehaviour::Count(0)` and a 30 ms PDU timeout, a dead bus would otherwise stall
-/// the state machine for seconds.
+/// With `RetryBehaviour::Count(2)` (`PDU_RETRY_COUNT`) and the default 25 ms PDU timeout
+/// (up to 75 ms per unreachable subdevice), a dead bus would otherwise stall the state machine
+/// for seconds.
 const SNAPSHOT_DEADLINE: Duration = Duration::from_millis(500);
 
 /// `AlStatus` (0x0130): low nibble is the state, bit 4 is the error flag.

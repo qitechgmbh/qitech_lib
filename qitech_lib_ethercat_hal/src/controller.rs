@@ -927,7 +927,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
         // A dead TX/RX thread only shows up here as timeouts or a lack of frame slots.
         if let Some(reason) = self.take_tx_rx_thread_exit() {
-            _ = self.op_error_tx.try_send(OpCycleError {
+            if let Err(send_err) = self.op_error_tx.try_send(OpCycleError {
                 cycle: self.cycle.load(Ordering::Acquire),
                 failure: OpCycleFailure::TxRxThreadExited(reason.clone()),
                 consecutive_failures: outcome.consecutive_failures,
@@ -935,11 +935,13 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 fatal: true,
                 rescued_retries: 0,
                 carrier_down,
-            });
+            }) {
+                tracing::warn!(?send_err, "Failed to enqueue fatal TxRxThreadExited event");
+            }
             return OpCycleStep::FatalThreadExited(reason);
         }
 
-        _ = self.op_error_tx.try_send(OpCycleError {
+        let send_res = self.op_error_tx.try_send(OpCycleError {
             cycle: self.cycle.load(Ordering::Acquire),
             failure: OpCycleFailure::TxRx(error),
             consecutive_failures: outcome.consecutive_failures,
@@ -949,6 +951,9 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             carrier_down,
         });
         if outcome.fatal {
+            if let Err(send_err) = send_res {
+                tracing::warn!(?send_err, "Failed to enqueue fatal TxRx OP error event");
+            }
             return OpCycleStep::FatalTxRx {
                 error,
                 consecutive_failures: outcome.consecutive_failures,
@@ -1004,6 +1009,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         ctx.spinner.sleep_until(self.next_cycle);
         self.cycle_time_us
             .store(cycle_start.elapsed().as_micros() as u64, Relaxed);
+        self.increment_cycle();
         state.ramp.not_all_op_cycles += 1;
 
         if state.ramp.not_all_op_cycles >= self.current_config.op_ramp_grace_cycles {

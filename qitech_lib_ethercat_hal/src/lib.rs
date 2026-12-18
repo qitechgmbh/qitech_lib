@@ -928,6 +928,8 @@ pub struct MasterConfiguration {
     pub realtime_optimizations: Option<RtOptimizationConfig>,
     pub dc_config: DcConfiguration,
     pub wkc_mismatch_threshold: u32,
+    /// Maximum OP-ramp cycles to wait for all subdevices to reach `OP` before aborting startup.
+    /// Scales with `target_cycle_time_us` (default `10000` cycles = `10 s` at `1 ms`).
     pub op_ramp_grace_cycles: u32,
     /// Consecutive transient `tx_rx` failures (timeouts, garbled or late replies, no free
     /// frame slot) tolerated in OP. The next one stops the controller. Any other error, and
@@ -937,7 +939,9 @@ pub struct MasterConfiguration {
     /// When set, a failure streak aborts once `failure_duration >= max_consecutive_failure_duration`
     /// (in addition to the `max_consecutive_tx_rx_failures` count cap).
     pub max_consecutive_failure_duration: Option<Duration>,
-    /// Global EtherCrab PDU timeout used for cyclic and non-cyclic exchanges.
+    /// Global EtherCrab PDU timeout used for all cyclic and non-cyclic exchanges (including
+    /// mailbox/SDO PDUs), paired with `RetryBehaviour::Count(2)` (up to `3 * pdu_timeout`
+    /// worst-case per exchange; default `25 ms` -> `75 ms`).
     pub pdu_timeout: Duration,
     /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
     pub op_recovery: OpRecoveryConfig,

@@ -867,4 +867,29 @@ mod tests {
         assert!(crate::is_subdevice_operational_in_mask(mask, 0x1004));
         assert!(!crate::is_subdevice_operational_in_mask(mask, 0x2000));
     }
+
+    #[test]
+    fn compute_rescued_retries_handles_boundaries_clamp_and_zero_timeout() {
+        let t = Duration::from_millis(25);
+        assert_eq!(
+            super::compute_rescued_retries(Duration::from_millis(24), t),
+            0
+        );
+        assert_eq!(
+            super::compute_rescued_retries(Duration::from_millis(25), t),
+            1
+        );
+        assert_eq!(
+            super::compute_rescued_retries(Duration::from_millis(50), t),
+            2
+        );
+        assert_eq!(
+            super::compute_rescued_retries(Duration::from_millis(500), t),
+            super::PDU_RETRY_COUNT as u32
+        );
+        assert_eq!(
+            super::compute_rescued_retries(Duration::from_millis(50), Duration::ZERO),
+            0
+        );
+    }
 }
