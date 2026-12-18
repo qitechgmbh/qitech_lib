@@ -11,6 +11,7 @@ pub mod helpers;
 pub mod interface_discovery;
 pub mod io;
 mod op_cycle;
+mod op_recovery;
 pub mod pdo;
 pub mod sdo;
 pub mod shared_config;
@@ -18,6 +19,7 @@ pub mod shared_config;
 use al_diagnostics::{TransitionLog, TransitionReport};
 pub use error::{ChannelError, DeviceError, Error, EthercatErr, InterfaceError, PdoError};
 use ethercrab::PduStorage;
+pub use op_recovery::OpRecoveryConfig;
 use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::Relaxed;
@@ -45,6 +47,11 @@ pub enum OpCycleFailure {
     RescuedRetry,
     /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
     TxRxThreadExited(String),
+    /// A subdevice entered permanent OP recovery lockout and aborted the OP loop. Always fatal.
+    SubdeviceLockedOut {
+        device_address: Option<u16>,
+        reason: String,
+    },
 }
 
 /// Sent to the client for every failed or retry-rescued `tx_rx` in OP.
@@ -936,6 +943,8 @@ pub struct MasterConfiguration {
     /// mailbox/SDO PDUs), paired with `RetryBehaviour::Count(2)` (up to `3 * pdu_timeout`
     /// worst-case per exchange; default `25 ms` -> `75 ms`).
     pub pdu_timeout: Duration,
+    /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
+    pub op_recovery: OpRecoveryConfig,
     /// Optional minimum SyncManager watchdog (`0x0420`) applied to subdevices before `SafeOp`.
     /// Only raises active watchdogs shorter than this duration (`Duration::ZERO` is a no-op;
     /// never lowers an existing register value). Raising `0x0420` delays hardware output cutoff
@@ -958,6 +967,7 @@ impl Default for MasterConfiguration {
             max_consecutive_tx_rx_failures: 5,
             max_consecutive_failure_duration: None,
             pdu_timeout: Duration::from_millis(25),
+            op_recovery: OpRecoveryConfig::default(),
             default_sync_manager_watchdog: None,
         }
     }
