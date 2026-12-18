@@ -3,8 +3,9 @@ use crate::EtherCATThreadResponseChannel;
 use crate::EthercatErr;
 use crate::TripleBufProducer;
 use crate::ethercrab_impl::{
-    configure_oversampling, eeprom_read, eeprom_write, enable_dc_sync, enable_dc_sync01, sdo_read,
-    sdo_write,
+    WatchdogBusCoverage, apply_default_sync_manager_watchdogs, compute_effective_stale_threshold,
+    configure_oversampling, eeprom_read, eeprom_write, enable_dc_sync, enable_dc_sync01,
+    probe_safeop_with_watchdog_fallback, sdo_read, sdo_write,
 };
 use crate::op_cycle::{
     OpFailureLimits, OpFailureTracker, OpStateAtomics, OpStateSnapshot, PDU_RETRY_COUNT,
@@ -381,6 +382,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         };
         self.pending_state_change = Some(op_request);
 
+        self.configure_preop_watchdogs(&group, maindevice);
+
         let mut group_preop_pdi: PreopPdiNoDcGroup = rt.block_on(self.transition(
             EtherCATTransition::PreOpToPreOpPdi,
             maindevice,
@@ -411,6 +414,31 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         Ok(PreopResult::PreopPdiDc(group_preop_pdi_dc))
     }
 
+    fn configure_preop_watchdogs(&mut self, group: &PreopGroup, maindevice: &MainDevice<'_>) {
+        let Some(default_watchdog) = self.current_config.default_sync_manager_watchdog else {
+            self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
+            return;
+        };
+
+        let result = apply_default_sync_manager_watchdogs(
+            group,
+            maindevice,
+            default_watchdog,
+            &mut self.configured_watchdogs,
+        );
+        match result {
+            Ok(coverage) => self.watchdog_bus_coverage = coverage,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    duration_ms = default_watchdog.as_millis() as u64,
+                    "failed to apply default SyncManager watchdogs in PreOp; continuing with partial coverage"
+                );
+                self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
+            }
+        }
+    }
+
     fn handle_preop_pdi(
         &mut self,
         group_opt: Option<PreopPdiDcGroup>,
@@ -419,6 +447,22 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     ) -> Result<OpStartupState, EthercatErr> {
         let rt = get_async_runtime();
         let group = group_opt.expect("PreopPdi state always holds a PreopPdiDcGroup");
+
+        // Probe SafeOp watchdog acceptance before running the DC alignment exchange so a
+        // 0x001F fallback never stalls between `next_cycle_wait` and `into_safe_op` / warmup.
+        if !self.configured_watchdogs.is_empty() {
+            let outcome =
+                probe_safeop_with_watchdog_fallback(maindevice, &mut self.configured_watchdogs);
+            if let Some(reason) = self.take_tx_rx_thread_exit() {
+                return Err(EthercatErr::TxRxThreadExited(reason));
+            }
+            self.watchdog_bus_coverage = self.watchdog_bus_coverage.after_probe(outcome);
+            self.op_mask_stale_threshold = compute_effective_stale_threshold(
+                &self.configured_watchdogs,
+                self.watchdog_bus_coverage,
+                self.op_mask_stale_threshold,
+            );
+        }
 
         let worst_case_pdu_latency = self
             .current_config
@@ -1166,6 +1210,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                         }
                         self.subdevice_count.store(i as u64, Relaxed);
                         drop(subdevice_guard);
+                        self.configured_watchdogs.clear();
+                        self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
                         self.op_mask_stale_threshold = crate::op_cycle::OP_MASK_STALE_THRESHOLD;
                         self.state.store(EtherCATState::PreOp.into(), Relaxed);
                         send_response(msg.response_channel, ChannelResponse::ChangeState(Ok(())));
