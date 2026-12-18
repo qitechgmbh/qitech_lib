@@ -147,6 +147,10 @@ impl OpFailureTracker {
     pub(crate) fn is_stable_for_recovery(&self) -> bool {
         self.stable_tx_rx_cycles >= self.limits.required_stable_cycles
     }
+
+    pub(crate) fn reset_stable_cycles(&mut self) {
+        self.stable_tx_rx_cycles = 0;
+    }
 }
 
 /// Publishes per-subdevice OP status atomics and logs transitions out of / back into full OP.
@@ -209,22 +213,24 @@ pub(crate) fn drain_recovery_events(
     permanent_lockout
 }
 
+/// Runs at most one recovery PDU exchange. Returns `false` if the PDU exchange itself failed
+/// so the caller can back off subsequent recovery traffic until cyclic frames stabilize again.
 pub(crate) async fn service_op_recovery(
     tracker: &mut OpRecoveryTracker,
     maindevice: &MainDevice<'_>,
     subdevice_addresses: &[u16],
     now: Instant,
-) {
+) -> bool {
     let Some(action) = tracker.next_action(now) else {
-        return;
+        return true;
     };
 
     match action {
         RecoveryAction::InspectStatus { index } => {
-            service_inspect_status(tracker, maindevice, subdevice_addresses, index).await;
+            service_inspect_status(tracker, maindevice, subdevice_addresses, index).await
         }
         RecoveryAction::InspectCode { index } => {
-            service_inspect_code(tracker, maindevice, subdevice_addresses, index).await;
+            service_inspect_code(tracker, maindevice, subdevice_addresses, index).await
         }
         RecoveryAction::WriteAck { index } => {
             service_write_al_control(
@@ -234,7 +240,7 @@ pub(crate) async fn service_op_recovery(
                 index,
                 RecoveryWriteKind::Ack,
             )
-            .await;
+            .await
         }
         RecoveryAction::WriteOp { index } => {
             service_write_al_control(
@@ -244,7 +250,7 @@ pub(crate) async fn service_op_recovery(
                 index,
                 RecoveryWriteKind::OpRequest,
             )
-            .await;
+            .await
         }
     }
 }
@@ -354,9 +360,9 @@ async fn service_inspect_status(
     maindevice: &MainDevice<'_>,
     subdevice_addresses: &[u16],
     index: usize,
-) {
+) -> bool {
     let Some(&addr) = subdevice_addresses.get(index) else {
-        return;
+        return true;
     };
     let raw_res = Command::fprd(addr, RegisterAddress::AlStatus.into())
         .receive::<u16>(maindevice)
@@ -369,8 +375,10 @@ async fn service_inspect_status(
         );
         classify_al_read_error(&err)
     });
+    let io_ok = status_res.is_ok();
     let decision = tracker.on_inspect_status_result(index, status_res, Instant::now());
     log_inspect_decision(addr, decision);
+    io_ok
 }
 
 async fn service_inspect_code(
@@ -378,9 +386,9 @@ async fn service_inspect_code(
     maindevice: &MainDevice<'_>,
     subdevice_addresses: &[u16],
     index: usize,
-) {
+) -> bool {
     let Some(&addr) = subdevice_addresses.get(index) else {
-        return;
+        return true;
     };
     let raw_res = Command::fprd(addr, RegisterAddress::AlStatusCode.into())
         .receive::<AlStatusCode>(maindevice)
@@ -393,8 +401,10 @@ async fn service_inspect_code(
         );
         classify_al_read_error(&err)
     });
+    let io_ok = code_res.is_ok();
     let decision = tracker.on_inspect_code_result(index, code_res, Instant::now());
     log_inspect_decision(addr, decision);
+    io_ok
 }
 
 struct AlControlWriteSpec {
@@ -409,9 +419,9 @@ async fn service_write_al_control(
     subdevice_addresses: &[u16],
     index: usize,
     kind: RecoveryWriteKind,
-) {
+) -> bool {
     let Some(&addr) = subdevice_addresses.get(index) else {
-        return;
+        return true;
     };
     let spec = match kind {
         RecoveryWriteKind::Ack => AlControlWriteSpec {
@@ -448,6 +458,7 @@ async fn service_write_al_control(
             RecoveryWriteOutcome::Succeeded
         });
     tracker.on_write_result(index, kind, outcome, Instant::now());
+    outcome == RecoveryWriteOutcome::Succeeded
 }
 
 fn log_recovery_event(

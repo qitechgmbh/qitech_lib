@@ -15,7 +15,10 @@ pub trait SerialInterfaceDevice {
     /// execute a fresh hardware initialization (`init_request` `0 -> 1 -> 0`) handshake.
     ///
     /// Discards any in-flight TX/RX transfer state and must be called from the same cyclic
-    /// context as PDO `input()`/`output()`.
+    /// context as PDO `input()`/`output()`. Callers must poll [`Self::serial_interface_initialize`]
+    /// until it returns `true`: `serial_interface_has_messages` / `serial_interface_read_message`
+    /// suppress reads until initialization completes, and writes issued mid-handshake are
+    /// discarded when toggles re-align.
     fn serial_interface_reset_init(&mut self, port: usize);
 }
 

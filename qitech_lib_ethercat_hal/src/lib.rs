@@ -943,10 +943,11 @@ pub struct MasterConfiguration {
     pub op_recovery: OpRecoveryConfig,
     /// Optional minimum SyncManager watchdog (`0x0420`) applied to subdevices before `SafeOp`.
     /// Only raises active watchdogs shorter than this duration (`Duration::ZERO` is a no-op;
-    /// never lowers an existing register value). Defaults to `None`, leaving each subdevice's
-    /// current `0x0420` register untouched (note: values written by an earlier run persist in
-    /// the ESC until power cycle). Subdevices that reject a raised value with AL status `0x001F`
-    /// automatically restore their previously read pre-write register value.
+    /// never lowers an existing register value). Raising `0x0420` delays hardware output cutoff
+    /// on communication loss. Defaults to `None`, leaving each subdevice's current `0x0420`
+    /// register untouched (note: values written by an earlier run persist in ESC RAM until power
+    /// cycle). If a subdevice rejects a raised value with AL status `0x001F`, the master
+    /// automatically restores the previously read pre-write register value.
     pub default_sync_manager_watchdog: Option<Duration>,
 }
 

@@ -172,9 +172,9 @@ pub trait EthercatDeviceProcessing {
 
     /// Returns the last operational state passed to [`Self::set_bus_operational`].
     ///
-    /// Starts at `true` (and defaults to `true` on drivers that do not override
-    /// [`Self::set_bus_operational`]) so callers that do not drive `set_bus_operational`
-    /// preserve existing behavior.
+    /// Defaults to `true`. Only drivers that override [`Self::set_bus_operational`] (such as the
+    /// `EL70xx` stepper drivers) track per-subdevice state; all other drivers always return
+    /// `true`.
     fn is_bus_operational(&self) -> bool {
         true
     }

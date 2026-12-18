@@ -13,8 +13,8 @@ pub(crate) const AL_CONTROL_SAFEOP_ACK: u16 = 0x0014;
 /// ETG1000.4 Table 35 AL Control request for Op (`0x0008`).
 pub(crate) const AL_CONTROL_OP: u16 = 0x0008;
 
-/// Maximum number of `WriteOp` attempt timestamps tracked per subdevice in the rolling window.
-/// `OpRecoveryConfig::max_attempts` is capped at this value.
+/// Maximum number of completed recovery timestamps tracked per subdevice in the rolling window.
+/// `OpRecoveryConfig::max_attempts` and `max_recoveries_in_window` are clamped to `1..=16`.
 const MAX_TRACKED_ATTEMPTS: usize = 16;
 
 const MIN_BUDGET_COOLDOWN: Duration = Duration::from_millis(1);
@@ -24,9 +24,10 @@ const MIN_BUDGET_COOLDOWN: Duration = Duration::from_millis(1);
 /// When `enabled` is `true`, the OP loop performs at most one synchronous `FPRD`/`FPWR`
 /// register exchange per cycle (in the idle window after publishing inputs) to inspect
 /// `AlStatus`/`AlStatusCode`, acknowledge allowlisted transient errors, and request `OP`.
-/// Note that recovering a subdevice re-enables its RxPDO outputs from the current PDI;
-/// permanent lockouts (non-SafeOp states, unrecoverable AL codes, flapping, or repeated
-/// attempt exhaustion) abort the OP loop with `EthercatErr::SubdeviceLockedOut`.
+/// Note that a lost recovery PDU blocks for up to `(PDU_RETRY_COUNT + 1) * pdu_timeout`, and
+/// recovering a subdevice re-enables its RxPDO outputs from the current PDI; permanent lockouts
+/// (non-SafeOp states, unrecoverable AL codes, flapping, or repeated attempt exhaustion) abort
+/// the OP loop with `EthercatErr::SubdeviceLockedOut`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpRecoveryConfig {
     /// Enables automatic `SafeOp -> OP` recovery and `SubdeviceLockedOut` abort in OP.
@@ -40,11 +41,12 @@ pub struct OpRecoveryConfig {
     /// Maximum consecutive `Inspect` / `WriteAck` failures before permanent lockout (clamped to `>= 1`).
     pub max_inspect_retries: u32,
     /// Rolling window for flapping detection and cooldown duration after the first attempt
-    /// budget exhaustion.
+    /// budget exhaustion (clamped to `>= 1 ms`).
     pub window: Duration,
     /// Minimum spacing between retry steps for the same subdevice.
     pub step_interval: Duration,
-    /// Time to wait for a subdevice to report `OP` after `WriteOp` before re-inspecting.
+    /// Time to wait for a subdevice to report `OP` after `WriteOp` before re-inspecting
+    /// (clamped to `>= 1 ms`).
     pub op_confirm_timeout: Duration,
     /// Number of consecutive error-free cyclic `tx_rx_dc` exchanges required before sending
     /// `FPRD`/`FPWR` recovery frames.
@@ -192,6 +194,25 @@ const fn clamp_at_least_one(value: u32) -> u32 {
     if value == 0 { 1 } else { value }
 }
 
+const fn clamp_tracked_limit(value: u32) -> u32 {
+    let max = MAX_TRACKED_ATTEMPTS as u32;
+    if value == 0 {
+        1
+    } else if value > max {
+        max
+    } else {
+        value
+    }
+}
+
+const fn clamp_min_duration(value: Duration, min: Duration) -> Duration {
+    if value.as_nanos() < min.as_nanos() {
+        min
+    } else {
+        value
+    }
+}
+
 /// Fixed-capacity per-subdevice state machine coordinating bounded `SAFE-OP -> OP` recovery.
 pub(crate) struct OpRecoveryTracker {
     config: OpRecoveryConfig,
@@ -202,9 +223,11 @@ pub(crate) struct OpRecoveryTracker {
 impl OpRecoveryTracker {
     pub(crate) const fn new(config: OpRecoveryConfig) -> Self {
         let sanitized = OpRecoveryConfig {
-            max_attempts: clamp_at_least_one(config.max_attempts),
-            max_recoveries_in_window: clamp_at_least_one(config.max_recoveries_in_window),
+            max_attempts: clamp_tracked_limit(config.max_attempts),
+            max_recoveries_in_window: clamp_tracked_limit(config.max_recoveries_in_window),
             max_inspect_retries: clamp_at_least_one(config.max_inspect_retries),
+            window: clamp_min_duration(config.window, MIN_BUDGET_COOLDOWN),
+            op_confirm_timeout: clamp_min_duration(config.op_confirm_timeout, MIN_BUDGET_COOLDOWN),
             ..config
         };
         Self {
@@ -465,11 +488,15 @@ impl OpRecoveryTracker {
                     delay: Duration::ZERO,
                 };
             }
-            SlotPhase::NeedInspectCode { .. } | SlotPhase::NeedAck | SlotPhase::NeedOpRequest
+            SlotPhase::NeedInspectCode { .. }
+            | SlotPhase::NeedAck
+            | SlotPhase::NeedOpRequest
+            | SlotPhase::WaitingForOp { .. }
+            | SlotPhase::BudgetLockedOut { .. }
                 if state != SubDeviceState::SafeOp =>
             {
-                // Subdevice left SafeOp (e.g. dropped to PreOp/Init) before the queued write ran;
-                // re-inspect immediately so we never write SafeOp+Ack to a PreOp terminal.
+                // Subdevice left SafeOp (e.g. dropped to PreOp/Init) during recovery or cooldown;
+                // re-inspect immediately so we never write SafeOp+Ack to PreOp or stall in cooldown.
                 slot.phase = SlotPhase::NeedInspectStatus {
                     since: now,
                     delay: Duration::ZERO,
@@ -1314,12 +1341,14 @@ mod tests {
             Some(RecoveryAction::InspectStatus { index: 0 })
         );
 
-        // Zero-valued config limits are sanitized to >= 1 so recovery still runs an attempt.
+        // Zero-valued config limits (u32 and Duration) are sanitized to safe minimums.
         let mut zero_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
             enabled: true,
             max_attempts: 0,
             max_recoveries_in_window: 0,
             max_inspect_retries: 0,
+            window: Duration::ZERO,
+            op_confirm_timeout: Duration::ZERO,
             ..OpRecoveryConfig::default()
         });
         zero_tracker.observe_states(&[SubDeviceState::SafeOp], t0);
@@ -1327,6 +1356,32 @@ mod tests {
             zero_tracker.on_inspect_status_result(0, Ok(0x0004), t0),
             InspectDecision::NeedsOpRequest { .. }
         ));
+        assert_eq!(
+            zero_tracker.next_action(t0),
+            Some(RecoveryAction::WriteOp { index: 0 })
+        );
+        zero_tracker.on_write_result(
+            0,
+            RecoveryWriteKind::OpRequest,
+            RecoveryWriteOutcome::Succeeded,
+            t0,
+        );
+        // Clamped op_confirm_timeout >= 1 ms prevents instant re-inspect at t0.
+        zero_tracker.observe_states(&[SubDeviceState::SafeOp], t0);
+        assert_eq!(zero_tracker.next_action(t0), None);
+        // Dropping to Init while WaitingForOp immediately forces re-inspection.
+        zero_tracker.observe_states(&[SubDeviceState::Init], t0);
+        assert_eq!(
+            zero_tracker.next_action(t0),
+            Some(RecoveryAction::InspectStatus { index: 0 })
+        );
+
+        // Disabled recovery emits no actions and keeps slots idle even when subdevices drop.
+        let mut disabled = OpRecoveryTracker::new(OpRecoveryConfig::default());
+        disabled.observe_states(&[SubDeviceState::SafeOp, SubDeviceState::Init], t0);
+        assert!(!disabled.has_active_work());
+        assert!(!disabled.has_non_idle_slots());
+        assert_eq!(disabled.next_action(t0), None);
     }
 
     #[test]
@@ -1363,5 +1418,16 @@ mod tests {
         tracker.observe_states(&two_safeop, t_cool);
         assert!(!tracker.is_locked_out(0));
         assert!(tracker.is_locked_out(1));
+
+        // Dropping to Init during BudgetLockedOut immediately triggers re-inspection (no 60 s wait).
+        let mut init_drop = test_tracker(1, 60);
+        init_drop.observe_states(&[SubDeviceState::SafeOp], t0);
+        drive_clean_safeop_write_op(&mut init_drop, 0, t0, RecoveryWriteOutcome::Failed);
+        assert!(init_drop.is_locked_out(0));
+        init_drop.observe_states(&[SubDeviceState::Init], t0 + Duration::from_millis(5));
+        assert_eq!(
+            init_drop.next_action(t0 + Duration::from_millis(5)),
+            Some(RecoveryAction::InspectStatus { index: 0 })
+        );
     }
 }

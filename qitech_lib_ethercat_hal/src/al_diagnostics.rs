@@ -259,7 +259,7 @@ async fn read_one_al_status(
 /// Read `(AlStatus, AlStatusCode)` from every known subdevice.
 ///
 /// Works in any master state, and after a group-consuming transition has dropped the group.
-/// Devices not reached before [`SNAPSHOT_DEADLINE`] are reported unreachable, not omitted.
+/// Devices not reached before `SNAPSHOT_DEADLINE` are reported unreachable, not omitted.
 pub async fn read_al_statuses(
     maindevice: &MainDevice<'_>,
     devices: &[(u16, String)],

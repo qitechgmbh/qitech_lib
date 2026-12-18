@@ -66,7 +66,9 @@ impl EthercatDeviceProcessing for EL7031 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        stm_control.reset = self.error_reset.next_reset_bit(stm_status.error);
+        stm_control.reset = self
+            .error_reset
+            .next_reset_bit(stm_status.error, self.bus_operational);
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -423,8 +425,10 @@ mod tests {
         assert_eq!(pulse[4] & 0x03, 0x03);
         assert_eq!(i16::from_le_bytes([pulse[6], pulse[7]]), 1234);
 
-        // RMW setter during active auto-pulse must NOT latch reset high on the next cycle.
+        // RMW setter during active 10 ms auto-pulse must NOT latch manual_reset high.
         dev.set_enabled(0, true);
+        assert!(!dev.get_output(0).unwrap().reset);
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
         let post_rmw = rx_pdo_bytes(&mut dev);
         assert_eq!(post_rmw[4] & 0x03, 0x01);
         assert_eq!(i16::from_le_bytes([post_rmw[6], post_rmw[7]]), 1234);

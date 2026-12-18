@@ -1118,13 +1118,16 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             return Ok(());
         }
         let addresses = &ctx.table.addresses[..ctx.table.count];
-        service_op_recovery(
+        if !service_op_recovery(
             &mut state.op_recovery,
             ctx.maindevice,
             addresses,
             cycle_start,
         )
-        .await;
+        .await
+        {
+            state.failure_tracker.reset_stable_cycles();
+        }
         if let Some(lockout) = drain_recovery_events(&mut state.op_recovery, addresses, false) {
             return Err(self
                 .abort_on_permanent_lockout(
@@ -1152,7 +1155,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         );
         let carrier_down = ctx.carrier_path.as_deref().is_some_and(read_carrier_down);
 
-        _ = self.op_error_tx.try_send(OpCycleError {
+        if let Err(send_err) = self.op_error_tx.try_send(OpCycleError {
             cycle: self.cycle.load(Ordering::Acquire),
             failure: OpCycleFailure::SubdeviceLockedOut {
                 device_address: lockout.device_address,
@@ -1163,7 +1166,12 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             fatal: true,
             rescued_retries: 0,
             carrier_down,
-        });
+        }) {
+            tracing::warn!(
+                ?send_err,
+                "Failed to enqueue fatal SubdeviceLockedOut event"
+            );
+        }
 
         // Record AL snapshot in transition_log before returning typed SubdeviceLockedOut.
         _ = self

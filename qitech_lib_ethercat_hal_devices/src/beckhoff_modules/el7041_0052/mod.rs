@@ -84,7 +84,9 @@ impl EthercatDeviceProcessing for EL7041_0052 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        stm_control.reset = self.error_reset.next_reset_bit(stm_status.error);
+        stm_control.reset = self
+            .error_reset
+            .next_reset_bit(stm_status.error, self.bus_operational);
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {

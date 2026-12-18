@@ -67,7 +67,9 @@ impl EthercatDeviceProcessing for EL7037 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        stm_control.reset = self.error_reset.next_reset_bit(stm_status.error);
+        stm_control.reset = self
+            .error_reset
+            .next_reset_bit(stm_status.error, self.bus_operational);
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -136,9 +138,9 @@ impl StepperVelocityEL70x1Device for EL7037 {
 
                 match &mut self.rxpdo.stm_control {
                     Some(stm_control) => {
+                        self.error_reset.set_manual(value.reset);
                         stm_control.enable = value.enable;
                         stm_control.reduce_torque = value.reduce_torque;
-                        self.error_reset.set_manual(value.reset);
                         stm_control.reset = value.reset;
                     }
                     None => {
