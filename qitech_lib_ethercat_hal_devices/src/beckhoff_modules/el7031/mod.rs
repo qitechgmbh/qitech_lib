@@ -388,13 +388,13 @@ mod tests {
     use bitvec::view::BitView;
     use qitech_lib_ethercat_hal::device::EthercatDevice;
 
-    fn ctrl_bits(dev: &mut EL7031) -> u8 {
+    fn rx_pdo_bytes(dev: &mut EL7031) -> [u8; 8] {
         let mut buf = [0u8; 8];
         dev.output_pre_process()
             .expect("EL7031 default PDO assignment supports output_pre_process");
         dev.output(buf.view_bits_mut::<Lsb0>())
             .expect("8-byte buffer fits EL7031 RxPDO");
-        buf[4] & 0x03
+        buf
     }
 
     #[test]
@@ -413,26 +413,28 @@ mod tests {
         )
         .expect("port 0 is valid on EL7031");
 
-        dev.txpdo
-            .stm_status
-            .as_mut()
-            .expect("default EL7031 config populates stm_status")
-            .error = false;
-        assert_eq!(ctrl_bits(&mut dev), 0x01);
-        dev.txpdo
-            .stm_status
-            .as_mut()
-            .expect("default EL7031 config populates stm_status")
-            .error = true;
-        assert_eq!(ctrl_bits(&mut dev), 0x03);
-        assert_eq!(ctrl_bits(&mut dev), 0x01);
-        assert_eq!(
-            dev.rxpdo
-                .stm_velocity
-                .as_ref()
-                .expect("default EL7031 config populates stm_velocity")
-                .velocity,
-            1234
-        );
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        let idle = rx_pdo_bytes(&mut dev);
+        assert_eq!(idle[4] & 0x03, 0x01);
+        assert_eq!(i16::from_le_bytes([idle[6], idle[7]]), 1234);
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+        let pulse = rx_pdo_bytes(&mut dev);
+        assert_eq!(pulse[4] & 0x03, 0x03);
+        assert_eq!(i16::from_le_bytes([pulse[6], pulse[7]]), 1234);
+
+        // RMW setter during active auto-pulse must NOT latch reset high on the next cycle.
+        dev.set_enabled(0, true);
+        let post_rmw = rx_pdo_bytes(&mut dev);
+        assert_eq!(post_rmw[4] & 0x03, 0x01);
+        assert_eq!(i16::from_le_bytes([post_rmw[6], post_rmw[7]]), 1234);
+
+        // Method syntax must resolve unambiguously on both concrete EL7031 and &dyn trait object.
+        dev.set_bus_operational(false);
+        assert!(!dev.is_bus_operational());
+        let dyn_dev: &dyn StepperVelocityEL70x1Device = &dev;
+        assert!(!dyn_dev.is_bus_operational());
+        dev.set_bus_operational(true);
+        assert!(dev.is_bus_operational());
     }
 }

@@ -20,19 +20,31 @@ const MAX_TRACKED_ATTEMPTS: usize = 16;
 const MIN_BUDGET_COOLDOWN: Duration = Duration::from_millis(1);
 
 /// Policy for recovering individual subdevices that leave `OP` during cyclic exchange.
+///
+/// When `enabled` is `true`, the OP loop performs at most one synchronous `FPRD`/`FPWR`
+/// register exchange per cycle (in the idle window after publishing inputs) to inspect
+/// `AlStatus`/`AlStatusCode`, acknowledge allowlisted transient errors, and request `OP`.
+/// Note that recovering a subdevice re-enables its RxPDO outputs from the current PDI;
+/// permanent lockouts (non-SafeOp states, unrecoverable AL codes, flapping, or repeated
+/// attempt exhaustion) abort the OP loop with `EthercatErr::SubdeviceLockedOut`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpRecoveryConfig {
+    /// Enables automatic `SafeOp -> OP` recovery and `SubdeviceLockedOut` abort in OP.
+    /// Defaults to `false` (passive `all_op`/`subdevice_op_mask` tracking only).
     pub enabled: bool,
-    /// Maximum `WriteOp` attempts per single outage episode (capped at `16`).
+    /// Maximum `WriteOp` attempts per outage episode before cooldown/lockout (clamped to `1..=16`).
     pub max_attempts: u32,
-    /// Maximum completed outage recoveries per subdevice within `window` before the flapping
-    /// circuit-breaker locks out (capped at `16`).
+    /// Maximum completed recoveries per subdevice within `window` before permanent flapping
+    /// lockout (clamped to `1..=16`).
     pub max_recoveries_in_window: u32,
-    /// Maximum consecutive `Inspect` / `WriteAck` failures before locking out a subdevice,
-    /// tracked separately from `WriteOp` attempts.
+    /// Maximum consecutive `Inspect` / `WriteAck` failures before permanent lockout (clamped to `>= 1`).
     pub max_inspect_retries: u32,
+    /// Rolling window for flapping detection and cooldown duration after the first attempt
+    /// budget exhaustion.
     pub window: Duration,
+    /// Minimum spacing between retry steps for the same subdevice.
     pub step_interval: Duration,
+    /// Time to wait for a subdevice to report `OP` after `WriteOp` before re-inspecting.
     pub op_confirm_timeout: Duration,
     /// Number of consecutive error-free cyclic `tx_rx_dc` exchanges required before sending
     /// `FPRD`/`FPWR` recovery frames.
@@ -176,6 +188,10 @@ pub(crate) enum RecoveryEvent {
     },
 }
 
+const fn clamp_at_least_one(value: u32) -> u32 {
+    if value == 0 { 1 } else { value }
+}
+
 /// Fixed-capacity per-subdevice state machine coordinating bounded `SAFE-OP -> OP` recovery.
 pub(crate) struct OpRecoveryTracker {
     config: OpRecoveryConfig,
@@ -185,8 +201,14 @@ pub(crate) struct OpRecoveryTracker {
 
 impl OpRecoveryTracker {
     pub(crate) const fn new(config: OpRecoveryConfig) -> Self {
+        let sanitized = OpRecoveryConfig {
+            max_attempts: clamp_at_least_one(config.max_attempts),
+            max_recoveries_in_window: clamp_at_least_one(config.max_recoveries_in_window),
+            max_inspect_retries: clamp_at_least_one(config.max_inspect_retries),
+            ..config
+        };
         Self {
-            config,
+            config: sanitized,
             slots: [const { SlotState::new() }; MAX_SUBDEVICES],
             next_poll_index: 0,
         }
@@ -313,7 +335,7 @@ impl OpRecoveryTracker {
     ) -> InspectDecision {
         let slot = &mut self.slots[index];
         let (state, error_flag) = decode_al_status(raw_status);
-        if state == Some(SubDeviceState::Op) && !error_flag {
+        if state == Some(SubDeviceState::Op) {
             slot.complete_recovery(index, now);
             return InspectDecision::RetryLater;
         }
@@ -443,6 +465,16 @@ impl OpRecoveryTracker {
                     delay: Duration::ZERO,
                 };
             }
+            SlotPhase::NeedInspectCode { .. } | SlotPhase::NeedAck | SlotPhase::NeedOpRequest
+                if state != SubDeviceState::SafeOp =>
+            {
+                // Subdevice left SafeOp (e.g. dropped to PreOp/Init) before the queued write ran;
+                // re-inspect immediately so we never write SafeOp+Ack to a PreOp terminal.
+                slot.phase = SlotPhase::NeedInspectStatus {
+                    since: now,
+                    delay: Duration::ZERO,
+                };
+            }
             SlotPhase::WaitingForOp { requested_at }
                 if now.saturating_duration_since(requested_at)
                     >= self.config.op_confirm_timeout =>
@@ -494,29 +526,24 @@ impl OpRecoveryTracker {
         let slot = &mut self.slots[index];
 
         if slot.recoveries_in_window(now, self.config.window) >= max_recoveries {
-            slot.phase = SlotPhase::BudgetLockedOut {
-                locked_at: now,
-                cooldown,
-            };
-            return Some(InspectDecision::LockedOut {
+            return Some(slot.lock_out_permanent(PermanentLockoutArgs {
+                index,
                 state,
                 error_flag,
                 status_code,
                 reason: LockoutReason::FlappingBudgetExhausted,
-            });
+            }));
         }
 
         if slot.outage_attempts >= max_attempts || slot.ack_attempts_without_clear >= max_attempts {
-            slot.phase = SlotPhase::BudgetLockedOut {
-                locked_at: now,
-                cooldown,
-            };
-            return Some(InspectDecision::LockedOut {
+            return Some(slot.exhaust_attempt_budget(
+                index,
                 state,
                 error_flag,
                 status_code,
-                reason: LockoutReason::AttemptBudgetExhausted,
-            });
+                now,
+                cooldown,
+            ));
         }
 
         None
@@ -590,10 +617,15 @@ impl OpRecoveryTracker {
         }
 
         if slot.outage_attempts >= max_attempts {
-            slot.phase = SlotPhase::BudgetLockedOut {
-                locked_at: now,
+            let status_code = slot.last_status_code;
+            _ = slot.exhaust_attempt_budget(
+                index,
+                Some(SubDeviceState::SafeOp),
+                false,
+                status_code,
+                now,
                 cooldown,
-            };
+            );
             return;
         }
 
@@ -654,6 +686,7 @@ struct PermanentLockoutArgs {
 struct SlotState {
     phase: SlotPhase,
     outage_attempts: u32,
+    budget_lockouts: u32,
     recoveries: [Option<Instant>; MAX_TRACKED_ATTEMPTS],
     next_recovery_slot: usize,
     inspect_failures: u32,
@@ -670,6 +703,7 @@ impl SlotState {
         Self {
             phase: SlotPhase::Idle,
             outage_attempts: 0,
+            budget_lockouts: 0,
             recoveries: [None; MAX_TRACKED_ATTEMPTS],
             next_recovery_slot: 0,
             inspect_failures: 0,
@@ -712,12 +746,46 @@ impl SlotState {
         });
         self.phase = SlotPhase::Idle;
         self.outage_attempts = 0;
+        self.budget_lockouts = 0;
         self.inspect_failures = 0;
         self.code_read_failures = 0;
         self.ack_failures = 0;
         self.ack_attempts_without_clear = 0;
         self.dropped_at = None;
         self.last_status_code = None;
+    }
+
+    /// Allows one temporary cooldown after the first attempt-budget exhaustion; a second
+    /// exhaustion without returning to OP escalates permanently so broken terminals cannot loop.
+    fn exhaust_attempt_budget(
+        &mut self,
+        index: usize,
+        state: Option<SubDeviceState>,
+        error_flag: bool,
+        status_code: Option<AlStatusCode>,
+        now: Instant,
+        cooldown: Duration,
+    ) -> InspectDecision {
+        if self.budget_lockouts >= 1 {
+            return self.lock_out_permanent(PermanentLockoutArgs {
+                index,
+                state,
+                error_flag,
+                status_code,
+                reason: LockoutReason::AttemptBudgetExhausted,
+            });
+        }
+        self.budget_lockouts = self.budget_lockouts.saturating_add(1);
+        self.phase = SlotPhase::BudgetLockedOut {
+            locked_at: now,
+            cooldown,
+        };
+        InspectDecision::LockedOut {
+            state,
+            error_flag,
+            status_code,
+            reason: LockoutReason::AttemptBudgetExhausted,
+        }
     }
 
     fn lock_out_permanent(&mut self, args: PermanentLockoutArgs) -> InspectDecision {
@@ -1107,10 +1175,10 @@ mod tests {
     }
 
     #[test]
-    fn persistent_err_and_failed_op_writes_enter_budget_cooldown_without_permanent_lockout() {
+    fn attempt_budget_exhaustion_cools_down_once_then_escalates_permanently() {
         let t0 = Instant::now();
 
-        // Persistent SafeOp+ERR where ACK succeeds hits temporary BudgetLockedOut (no LockedOut event).
+        // Persistent SafeOp+ERR hits 1st BudgetLockedOut cooldown, then escalates permanently on 2nd.
         let mut ack_tracker = test_tracker(2, 10);
         ack_tracker.observe_states(&[SubDeviceState::SafeOp], t0);
         for i in 0..2u64 {
@@ -1134,38 +1202,60 @@ mod tests {
         assert!(ack_tracker.is_locked_out(0));
         assert_eq!(ack_tracker.take_event(), None);
 
-        // Cooldown expires after window and resets ack_attempts_without_clear.
+        // After cooldown, a 2nd attempt exhaustion without recovering escalates permanently.
         let t_cool = t_lim + Duration::from_secs(60);
         ack_tracker.observe_states(&[SubDeviceState::SafeOp], t_cool);
         assert!(!ack_tracker.is_locked_out(0));
+        for i in 0..2u64 {
+            drive_err_ack(
+                &mut ack_tracker,
+                0,
+                AlStatusCode::PllError,
+                RecoveryWriteOutcome::Succeeded,
+                t_cool + Duration::from_millis(i * 50),
+            );
+        }
+        let t_esc = t_cool + Duration::from_millis(100);
+        _ = ack_tracker.on_inspect_status_result(0, Ok(0x0014), t_esc);
+        _ = ack_tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t_esc);
+        assert!(matches!(
+            ack_tracker.take_event(),
+            Some(RecoveryEvent::LockedOut {
+                reason: LockoutReason::AttemptBudgetExhausted,
+                ..
+            })
+        ));
 
-        // Failed WriteOp consumes attempt budget into temporary cooldown.
-        let mut op_tracker = test_tracker(2, 10);
+        // Failed WriteOp also cools down once and escalates permanently on the 2nd exhaustion.
+        let mut op_tracker = test_tracker(1, 10);
         op_tracker.observe_states(&[SubDeviceState::SafeOp], t0);
         drive_clean_safeop_write_op(&mut op_tracker, 0, t0, RecoveryWriteOutcome::Failed);
-        assert!(!op_tracker.is_locked_out(0));
-        drive_clean_safeop_write_op(
-            &mut op_tracker,
-            0,
-            t0 + Duration::from_millis(50),
-            RecoveryWriteOutcome::Failed,
-        );
         assert!(op_tracker.is_locked_out(0));
         assert_eq!(op_tracker.take_event(), None);
+        let t_retry = t0 + Duration::from_secs(60);
+        op_tracker.observe_states(&[SubDeviceState::SafeOp], t_retry);
+        drive_clean_safeop_write_op(&mut op_tracker, 0, t_retry, RecoveryWriteOutcome::Failed);
+        assert!(matches!(
+            op_tracker.take_event(),
+            Some(RecoveryEvent::LockedOut {
+                reason: LockoutReason::AttemptBudgetExhausted,
+                ..
+            })
+        ));
     }
 
     #[test]
-    fn self_recovery_during_inspect_and_flapping_breaker_respect_window() {
+    fn op_with_err_stale_phase_drop_flapping_escalation_and_zero_config() {
         let mut tracker = test_tracker(2, 60);
         let t0 = Instant::now();
 
-        // Recovery #1: terminal reaches OP before next observe_states, caught in InspectStatus.
+        // Recovery #1: terminal reports OP+ERR (0x0018) on inspect -> completes recovery instead of NotInSafeOp abort.
         tracker.observe_states(&[SubDeviceState::SafeOp], t0);
         drive_clean_safeop_write_op(&mut tracker, 0, t0, RecoveryWriteOutcome::Succeeded);
         let t1 = t0 + Duration::from_secs(1);
         tracker.observe_states(&[SubDeviceState::SafeOp], t1);
         assert_eq!(
-            tracker.on_inspect_status_result(0, Ok(0x0008), t1),
+            tracker.on_inspect_status_result(0, Ok(0x0018), t1),
             InspectDecision::RetryLater
         );
         assert_eq!(
@@ -1179,7 +1269,7 @@ mod tests {
         );
         assert!(!tracker.has_non_idle_slots());
 
-        // Recovery #2 uses a fresh 2-attempt budget and fills max_recoveries_in_window = 2.
+        // Recovery #2 fills max_recoveries_in_window = 2.
         let t2 = t1 + Duration::from_secs(2);
         tracker.observe_states(&[SubDeviceState::SafeOp], t2);
         drive_clean_safeop_write_op(&mut tracker, 0, t2, RecoveryWriteOutcome::Succeeded);
@@ -1189,7 +1279,7 @@ mod tests {
             Some(RecoveryEvent::Recovered { .. })
         ));
 
-        // 3rd dropout within 60 s trips flapping breaker (temporary cooldown, cools down after 60 s).
+        // 3rd dropout within 60 s escalates immediately to permanent FlappingBudgetExhausted lockout.
         let t3 = t2 + Duration::from_secs(2);
         tracker.observe_states(&[SubDeviceState::SafeOp], t3);
         assert!(matches!(
@@ -1199,14 +1289,42 @@ mod tests {
                 ..
             }
         ));
-        assert!(tracker.is_locked_out(0));
-        assert_eq!(tracker.take_event(), None);
-
-        let t_cool = t3 + Duration::from_secs(60);
-        tracker.observe_states(&[SubDeviceState::SafeOp], t_cool);
-        assert!(!tracker.is_locked_out(0));
         assert!(matches!(
-            tracker.on_inspect_status_result(0, Ok(0x0004), t_cool),
+            tracker.take_event(),
+            Some(RecoveryEvent::LockedOut {
+                reason: LockoutReason::FlappingBudgetExhausted,
+                ..
+            })
+        ));
+        tracker.observe_states(&[SubDeviceState::SafeOp], t3 + Duration::from_secs(120));
+        assert!(tracker.is_locked_out(0));
+
+        // Stale NeedAck invalidated when cyclic state drops to PreOp (never writes 0x0014 to PreOp).
+        let mut drop_tracker = test_tracker(3, 10);
+        drop_tracker.observe_states(&[SubDeviceState::SafeOp], t0);
+        _ = drop_tracker.on_inspect_status_result(0, Ok(0x0014), t0);
+        _ = drop_tracker.on_inspect_code_result(0, Ok(AlStatusCode::SyncManagerWatchdog), t0);
+        assert_eq!(
+            drop_tracker.next_action(t0),
+            Some(RecoveryAction::WriteAck { index: 0 })
+        );
+        drop_tracker.observe_states(&[SubDeviceState::PreOp], t0 + Duration::from_millis(1));
+        assert_eq!(
+            drop_tracker.next_action(t0 + Duration::from_millis(1)),
+            Some(RecoveryAction::InspectStatus { index: 0 })
+        );
+
+        // Zero-valued config limits are sanitized to >= 1 so recovery still runs an attempt.
+        let mut zero_tracker = OpRecoveryTracker::new(OpRecoveryConfig {
+            enabled: true,
+            max_attempts: 0,
+            max_recoveries_in_window: 0,
+            max_inspect_retries: 0,
+            ..OpRecoveryConfig::default()
+        });
+        zero_tracker.observe_states(&[SubDeviceState::SafeOp], t0);
+        assert!(matches!(
+            zero_tracker.on_inspect_status_result(0, Ok(0x0004), t0),
             InspectDecision::NeedsOpRequest { .. }
         ));
     }

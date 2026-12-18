@@ -25,8 +25,8 @@ const MAX_REPORTS: usize = 32;
 const SNAPSHOT_DEADLINE: Duration = Duration::from_millis(500);
 
 /// `AlStatus` (0x0130): low nibble is the state, bit 4 is the error flag.
-pub(crate) const AL_STATUS_STATE_MASK: u16 = 0x000F;
-pub(crate) const AL_STATUS_ERROR_FLAG: u16 = 0x0010;
+const AL_STATUS_STATE_MASK: u16 = 0x000F;
+const AL_STATUS_ERROR_FLAG: u16 = 0x0010;
 
 /// One subdevice's AL state, from `AlStatus` (0x0130) and `AlStatusCode` (0x0134).
 #[derive(Clone, Debug)]

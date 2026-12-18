@@ -8,11 +8,12 @@ use crate::ethercrab_impl::{
     probe_safeop_with_watchdog_fallback, sdo_read, sdo_write,
 };
 use crate::op_cycle::{
-    OpFailureLimits, OpFailureTracker, OpStateAtomics, OpStateSnapshot, PermanentSubdeviceLockout,
-    SubdeviceOpState, compute_rescued_retries, compute_subdevice_op_mask, drain_recovery_events,
-    is_retryable, read_carrier_down, service_op_recovery,
+    OpFailureLimits, OpFailureTracker, OpStateAtomics, OpStateSnapshot, PDU_RETRY_COUNT,
+    PermanentSubdeviceLockout, SubdeviceOpState, compute_rescued_retries,
+    compute_subdevice_op_mask, drain_recovery_events, is_retryable, read_carrier_down,
+    service_op_recovery,
 };
-use crate::op_recovery::{OpRecoveryConfig, OpRecoveryTracker};
+use crate::op_recovery::OpRecoveryTracker;
 use crate::{
     ChannelRequests, ChannelResponse, Consumer, ETHERCAT_TX_RX_SIZE, EtherCATState, MAX_SUBDEVICES,
     PDI_LEN, PDU_STORAGE, Producer, al_diagnostics::EtherCATTransition, get_async_runtime,
@@ -118,7 +119,8 @@ enum OpRampStatus {
 }
 
 const DC_STATIC_SYNC_MIN_SAMPLES: u32 = 8;
-const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+// 10 s gives ~400 25 ms windows so EMA(64) settles below 300 ns even after a multi-ms first sample.
+const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const SAFEOP_DC_WARMUP_CYCLES: u32 = 100;
 const OP_RAMP_RECOVERY_START_CYCLE: u32 = 500;
 
@@ -185,10 +187,10 @@ fn setup_tx_rx_thread(
             mailbox_response: Duration::from_millis(1000),
         },
         MainDeviceConfig {
-            // Allow 2 retries (3 attempts total) so single-frame drops or non-RT startup jitter
-            // spikes do not abort transitions; with the 25 ms default pdu_timeout worst-case
-            // lost-frame latency stays at 75 ms (below the 100 ms Beckhoff SM watchdog).
-            retry_behaviour: RetryBehaviour::Count(2),
+            // Allow PDU_RETRY_COUNT retries (3 attempts total) so single-frame drops are rescued
+            // inside one exchange while worst-case single-call latency stays at 75 ms (< 100 ms
+            // Beckhoff default SM watchdog) with the 25 ms default pdu_timeout.
+            retry_behaviour: RetryBehaviour::Count(PDU_RETRY_COUNT),
             dc_static_sync_iterations: 10_000,
         },
     ));
@@ -429,16 +431,17 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             default_watchdog,
             &mut self.configured_watchdogs,
         );
-        if let Err(err) = result {
-            tracing::warn!(
-                error = %err,
-                duration_ms = default_watchdog.as_millis() as u64,
-                "failed to apply default SyncManager watchdogs in PreOp; continuing with partial coverage"
-            );
-            self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
-            return;
+        match result {
+            Ok(coverage) => self.watchdog_bus_coverage = coverage,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    duration_ms = default_watchdog.as_millis() as u64,
+                    "failed to apply default SyncManager watchdogs in PreOp; continuing with partial coverage"
+                );
+                self.watchdog_bus_coverage = WatchdogBusCoverage::Partial;
+            }
         }
-        self.watchdog_bus_coverage = WatchdogBusCoverage::Complete;
     }
 
     fn handle_preop_pdi(
@@ -463,6 +466,20 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 &self.configured_watchdogs,
                 self.watchdog_bus_coverage,
                 self.op_mask_stale_threshold,
+            );
+        }
+
+        let worst_case_pdu_latency = self
+            .current_config
+            .pdu_timeout
+            .saturating_mul((PDU_RETRY_COUNT + 1) as u32);
+        if worst_case_pdu_latency >= self.op_mask_stale_threshold {
+            tracing::warn!(
+                pdu_timeout_ms = self.current_config.pdu_timeout.as_millis() as u64,
+                pdu_attempts = PDU_RETRY_COUNT + 1,
+                worst_case_pdu_latency_ms = worst_case_pdu_latency.as_millis() as u64,
+                op_mask_stale_threshold_ms = self.op_mask_stale_threshold.as_millis() as u64,
+                "worst-case single-exchange PDU retry latency meets or exceeds effective SyncManager watchdog threshold"
             );
         }
 
@@ -767,10 +784,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             op_state: SubdeviceOpState::default(),
             op_recovery: OpRecoveryTracker::new(self.current_config.op_recovery),
             ramp: OpRampState {
-                recovery: OpRecoveryTracker::new(OpRecoveryConfig {
-                    window: Duration::from_secs(30),
-                    ..self.current_config.op_recovery
-                }),
+                recovery: OpRecoveryTracker::new(self.current_config.op_recovery),
                 started: Instant::now(),
                 not_all_op_cycles: 0,
             },
@@ -874,7 +888,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             compute_rescued_retries(now.saturating_duration_since(cycle_start), ctx.pdu_timeout);
         if rescued_retries > 0 {
             let carrier_down = ctx.carrier_path.as_deref().is_some_and(read_carrier_down);
-            _ = self.op_error_tx.send(OpCycleError {
+            _ = self.op_error_tx.try_send(OpCycleError {
                 cycle: self.cycle.load(Ordering::Acquire),
                 failure: OpCycleFailure::RescuedRetry,
                 consecutive_failures: 0,
@@ -913,7 +927,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
 
         // A dead TX/RX thread only shows up here as timeouts or a lack of frame slots.
         if let Some(reason) = self.take_tx_rx_thread_exit() {
-            _ = self.op_error_tx.send(OpCycleError {
+            _ = self.op_error_tx.try_send(OpCycleError {
                 cycle: self.cycle.load(Ordering::Acquire),
                 failure: OpCycleFailure::TxRxThreadExited(reason.clone()),
                 consecutive_failures: outcome.consecutive_failures,
@@ -925,7 +939,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             return OpCycleStep::FatalThreadExited(reason);
         }
 
-        _ = self.op_error_tx.send(OpCycleError {
+        _ = self.op_error_tx.try_send(OpCycleError {
             cycle: self.cycle.load(Ordering::Acquire),
             failure: OpCycleFailure::TxRx(error),
             consecutive_failures: outcome.consecutive_failures,
@@ -1138,10 +1152,13 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         );
         let carrier_down = ctx.carrier_path.as_deref().is_some_and(read_carrier_down);
 
-        _ = self.op_error_tx.send(OpCycleError {
+        _ = self.op_error_tx.try_send(OpCycleError {
             cycle: self.cycle.load(Ordering::Acquire),
-            failure: OpCycleFailure::TxRx(ethercrab::error::Error::StateTransition),
-            consecutive_failures: 1,
+            failure: OpCycleFailure::SubdeviceLockedOut {
+                device_address: lockout.device_address,
+                reason: reason.clone(),
+            },
+            consecutive_failures: 0,
             failure_duration: Duration::ZERO,
             fatal: true,
             rescued_retries: 0,
@@ -1480,7 +1497,6 @@ enum DcDiffRead<'a> {
 struct DcWindowStats {
     max_deviation: u32,
     sampled_devices: usize,
-    had_read_error: bool,
 }
 
 fn should_poll_dc_sync_diff(
@@ -1546,40 +1562,33 @@ impl DcStaticSyncState {
         samples: &[DcDiffSample],
         err_context: impl Fn(usize, &ethercrab::error::Error) -> String,
     ) -> bool {
+        if let Some(failed) = samples
+            .iter()
+            .find_map(|s| match classify_dc_diff_read(&s.reading) {
+                DcDiffRead::TransportError(err) => Some((s.index, err)),
+                _ => None,
+            })
+        {
+            self.last_error = Some(err_context(failed.0, failed.1));
+            return false;
+        }
+
         let mut stats = DcWindowStats {
             max_deviation: 0,
             sampled_devices: 0,
-            had_read_error: false,
         };
 
         for sample in samples {
-            self.record_sample(sample, &mut stats, &err_context);
+            if let DcDiffRead::Sample(diff) = classify_dc_diff_read(&sample.reading) {
+                self.record_ema_diff(sample.index, diff, &mut stats);
+            }
         }
 
-        if stats.had_read_error {
-            return false;
-        }
         self.valid_samples = self.valid_samples.saturating_add(1);
         self.last_max_deviation = Some(stats.max_deviation);
         self.last_error = None;
         self.valid_samples >= DC_STATIC_SYNC_MIN_SAMPLES
             && (stats.sampled_devices == 0 || stats.max_deviation < 300)
-    }
-
-    fn record_sample(
-        &mut self,
-        sample: &DcDiffSample,
-        stats: &mut DcWindowStats,
-        err_context: &impl Fn(usize, &ethercrab::error::Error) -> String,
-    ) {
-        match classify_dc_diff_read(&sample.reading) {
-            DcDiffRead::Sample(diff) => self.record_ema_diff(sample.index, diff, stats),
-            DcDiffRead::Unsupported => {}
-            DcDiffRead::TransportError(err) => {
-                stats.had_read_error = true;
-                self.last_error = Some(err_context(sample.index, err));
-            }
-        }
     }
 
     fn record_ema_diff(&mut self, index: usize, diff: i32, stats: &mut DcWindowStats) {

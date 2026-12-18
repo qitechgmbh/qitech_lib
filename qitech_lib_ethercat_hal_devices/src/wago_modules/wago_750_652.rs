@@ -12,6 +12,7 @@ pub struct Wago750_652 {
     tx_bit_offset: usize,
     rx_bit_offset: usize,
     started_init: bool,
+    init_complete: bool,
     pub rx_pdo: Wago750_652RxPdo,
     pub tx_pdo: Wago750_652TxPdo,
     has_messages_last_toggle: bool,
@@ -200,6 +201,7 @@ impl NewEthercatDevice for Wago750_652 {
             rx_pdo: Wago750_652RxPdo::default(),
             tx_pdo: Wago750_652TxPdo::default(),
             started_init: false,
+            init_complete: false,
             has_messages_last_toggle: false,
         }
     }
@@ -261,6 +263,9 @@ impl SerialInterfaceDevice for Wago750_652 {
     }
 
     fn serial_interface_has_messages(&mut self, _port: usize) -> bool {
+        if !self.init_complete {
+            return false;
+        }
         return self.tx_pdo.status.receive_request != self.has_messages_last_toggle;
     }
 
@@ -284,12 +289,17 @@ impl SerialInterfaceDevice for Wago750_652 {
     fn serial_interface_initialize(&mut self, _port: usize) -> bool {
         if !self.rx_pdo.control.init_request && !self.tx_pdo.status.init_ack && !self.started_init {
             self.rx_pdo.control.init_request = true;
+            self.rx_pdo.control.output_length = 0;
             self.started_init = true;
             return false;
         }
 
         if self.rx_pdo.control.init_request && self.tx_pdo.status.init_ack {
             self.rx_pdo.control.init_request = false;
+            self.rx_pdo.control.transmit_request = self.tx_pdo.status.transmit_ack;
+            self.rx_pdo.control.receive_ack = self.tx_pdo.status.receive_request;
+            self.rx_pdo.control.output_length = 0;
+            self.has_messages_last_toggle = self.tx_pdo.status.receive_request;
             return false;
         }
 
@@ -298,10 +308,22 @@ impl SerialInterfaceDevice for Wago750_652 {
         }
 
         if !self.rx_pdo.control.init_request && !self.tx_pdo.status.init_ack && self.started_init {
-            self.has_messages_last_toggle = self.tx_pdo.status.receive_request;
+            if !self.init_complete {
+                self.rx_pdo.control.transmit_request = self.tx_pdo.status.transmit_ack;
+                self.rx_pdo.control.receive_ack = self.tx_pdo.status.receive_request;
+                self.has_messages_last_toggle = self.tx_pdo.status.receive_request;
+                self.init_complete = true;
+            }
             return true;
         }
         false
+    }
+
+    fn serial_interface_reset_init(&mut self, _port: usize) {
+        self.started_init = false;
+        self.init_complete = false;
+        self.rx_pdo.control.init_request = false;
+        self.rx_pdo.control.output_length = 0;
     }
 }
 

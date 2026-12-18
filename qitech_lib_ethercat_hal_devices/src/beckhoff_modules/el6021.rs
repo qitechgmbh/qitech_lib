@@ -402,6 +402,7 @@ pub struct EL6021 {
     pub output_ts: u64,
     pub input_ts: u64,
     pub initialized: bool,
+    init_complete: bool,
     pub has_messages_last_toggle: bool,
 }
 
@@ -438,6 +439,7 @@ impl NewEthercatDevice for EL6021 {
             input_ts: 0,
             has_messages_last_toggle: false,
             initialized: false,
+            init_complete: false,
         }
     }
 }
@@ -449,6 +451,9 @@ pub enum EL6021Port {
 
 impl SerialInterfaceDevice for EL6021 {
     fn serial_interface_has_messages(&mut self, _port: usize) -> bool {
+        if !self.init_complete {
+            return false;
+        }
         if let Some(tx_pdo) = &mut self.txpdo.com_tx_pdo_map_22_byte {
             // Only check if the bit has changed, don't update our state yet
             return tx_pdo.status.receive_request != self.has_messages_last_toggle;
@@ -562,6 +567,10 @@ impl SerialInterfaceDevice for EL6021 {
         */
         if rxpdo.control.init_request && txpdo.status.init_accepted {
             rxpdo.control.init_request = false;
+            rxpdo.control.transmit_request = txpdo.status.transmit_accepted;
+            rxpdo.control.received_acepted = txpdo.status.receive_request;
+            rxpdo.length = 0;
+            self.has_messages_last_toggle = txpdo.status.receive_request;
             return false;
         }
 
@@ -572,6 +581,7 @@ impl SerialInterfaceDevice for EL6021 {
         */
         if !rxpdo.control.init_request && !txpdo.status.init_accepted && !self.initialized {
             rxpdo.control.init_request = true;
+            rxpdo.length = 0;
             self.initialized = true;
             return false;
         }
@@ -590,8 +600,12 @@ impl SerialInterfaceDevice for EL6021 {
             init_request 0: The terminal is ready again for serial data exchange.
         */
         if !rxpdo.control.init_request && !txpdo.status.init_accepted && self.initialized {
-            // set inital state of the toggle
-            self.has_messages_last_toggle = txpdo.status.receive_request;
+            if !self.init_complete {
+                rxpdo.control.transmit_request = txpdo.status.transmit_accepted;
+                rxpdo.control.received_acepted = txpdo.status.receive_request;
+                self.has_messages_last_toggle = txpdo.status.receive_request;
+                self.init_complete = true;
+            }
             return true;
         }
 
@@ -600,11 +614,9 @@ impl SerialInterfaceDevice for EL6021 {
 
     fn serial_interface_reset_init(&mut self, _port: usize) {
         self.initialized = false;
-        self.has_messages_last_toggle = false;
+        self.init_complete = false;
         if let Some(rxpdo) = &mut self.rxpdo.com_rx_pdo_map_22_byte {
             rxpdo.control.init_request = false;
-            rxpdo.control.transmit_request = false;
-            rxpdo.control.received_acepted = false;
             rxpdo.length = 0;
         }
     }
@@ -614,6 +626,7 @@ impl SerialInterfaceDevice for EL6021 {
 mod tests {
     use super::*;
     use bitvec::prelude::*;
+    use qitech_lib_ethercat_hal::device::EthercatDevice;
 
     #[test]
     fn test_standard_22_byte_mdp600_input_read() {
@@ -670,66 +683,86 @@ mod tests {
         }
     }
 
+    fn feed_tx_pdo(dev: &mut EL6021, status_byte: u8, data: &[u8]) {
+        let mut raw = [0u8; 24];
+        raw[0] = status_byte;
+        raw[1] = data.len() as u8;
+        raw[2..2 + data.len()].copy_from_slice(data);
+        dev.input(raw.view_bits::<Lsb0>()).expect("EL6021 input");
+    }
+
+    fn read_rx_pdo(dev: &EL6021) -> [u8; 24] {
+        let mut raw = [0u8; 24];
+        dev.output(raw.view_bits_mut::<Lsb0>())
+            .expect("EL6021 output");
+        raw
+    }
+
     #[test]
-    fn serial_interface_reset_init_clears_dirty_toggles_and_forces_hardware_rehandshake() {
+    fn reset_init_resyncs_toggles_and_blocks_ghost_reads_on_raw_pdos() {
+        const TA: u8 = 1 << 0;
+        const RR: u8 = 1 << 1;
+        const INIT_ACC: u8 = 1 << 2;
+        const TR: u8 = 1 << 0;
+        const RA: u8 = 1 << 1;
+        const INIT_REQ: u8 = 1 << 2;
+
         let mut dev = EL6021::new();
-        fn rx_pdo(d: &EL6021) -> &Standard22ByteMdp600Output {
-            d.rxpdo
-                .com_rx_pdo_map_22_byte
-                .as_ref()
-                .expect("default EL6021 config populates 22-byte RxPDO")
-        }
-        let set_status = |d: &mut EL6021, init_accepted: bool, receive_request: bool| {
-            let status = &mut d
-                .txpdo
-                .com_tx_pdo_map_22_byte
-                .as_mut()
-                .expect("default EL6021 config populates 22-byte TxPDO")
-                .status;
-            status.init_accepted = init_accepted;
-            status.receive_request = receive_request;
-        };
-
+        // Initial handshake with terminal at TA=0, RR=0.
+        feed_tx_pdo(&mut dev, 0, &[]);
         assert!(!dev.serial_interface_initialize(0));
-        assert!(rx_pdo(&dev).control.init_request);
-        set_status(&mut dev, true, false);
+        assert_eq!(read_rx_pdo(&dev)[0] & INIT_REQ, INIT_REQ);
+        feed_tx_pdo(&mut dev, INIT_ACC, &[]);
         assert!(!dev.serial_interface_initialize(0));
-        assert!(!rx_pdo(&dev).control.init_request);
-        set_status(&mut dev, false, false);
+        assert_eq!(read_rx_pdo(&dev)[0] & INIT_REQ, 0);
+        feed_tx_pdo(&mut dev, 0, &[]);
         assert!(dev.serial_interface_initialize(0));
 
-        // Simulate dirty prior TX/RX toggle state before a stall-triggered hardware re-init.
-        {
-            let rx = dev
-                .rxpdo
-                .com_rx_pdo_map_22_byte
-                .as_mut()
-                .expect("default EL6021 config populates 22-byte RxPDO");
-            rx.control.transmit_request = true;
-            rx.control.received_acepted = true;
-            rx.length = 12;
-        }
-        dev.has_messages_last_toggle = true;
-
-        dev.serial_interface_reset_init(0);
-        assert!(!rx_pdo(&dev).control.init_request);
-        assert!(!rx_pdo(&dev).control.transmit_request);
-        assert!(!rx_pdo(&dev).control.received_acepted);
-        assert_eq!(rx_pdo(&dev).length, 0);
-        assert!(!dev.has_messages_last_toggle);
-
-        assert!(!dev.serial_interface_initialize(0));
-        assert!(rx_pdo(&dev).control.init_request);
-        set_status(&mut dev, true, false);
-        assert!(!dev.serial_interface_initialize(0));
-        assert!(!rx_pdo(&dev).control.init_request);
-        set_status(&mut dev, false, true);
-        assert!(dev.serial_interface_initialize(0));
-        assert!(dev.has_messages_last_toggle);
-        assert!(
-            dev.serial_interface_write_message(0, Vec::new())
-                .expect("empty write checks TX-ready toggle match")
+        // Send and receive one frame so both sides end up at TR=TA=1, RA=RR=1 with stale RX bytes.
+        assert!(dev.serial_interface_write_message(0, vec![0x11]).unwrap());
+        feed_tx_pdo(&mut dev, TA | RR, &[1, 2, 3, 4, 5]);
+        assert_eq!(
+            dev.serial_interface_read_message(0),
+            Some(vec![1, 2, 3, 4, 5])
         );
+        assert_eq!(read_rx_pdo(&dev)[0] & (TR | RA), TR | RA);
+
+        // Reset must NOT flip TR/RA early or expose the stale RX frame before re-init finishes.
+        dev.serial_interface_reset_init(0);
+        assert!(!dev.serial_interface_has_messages(0));
+        assert_eq!(dev.serial_interface_read_message(0), None);
+        assert_eq!(read_rx_pdo(&dev)[0] & (TR | RA | INIT_REQ), TR | RA);
+
+        // Re-handshake while terminal preserves TA=1, RR=1 across init.
+        assert!(!dev.serial_interface_initialize(0));
+        assert_eq!(read_rx_pdo(&dev)[0] & INIT_REQ, INIT_REQ);
+        feed_tx_pdo(&mut dev, TA | RR | INIT_ACC, &[1, 2, 3, 4, 5]);
+        assert!(!dev.serial_interface_initialize(0));
+        assert_eq!(read_rx_pdo(&dev)[0] & INIT_REQ, 0);
+        feed_tx_pdo(&mut dev, TA | RR, &[1, 2, 3, 4, 5]);
+        assert!(dev.serial_interface_initialize(0));
+
+        // Master toggles stay aligned with TA=1, RR=1: TX is ready, no ghost RX, next TX flips TR 1->0.
+        assert!(!dev.serial_interface_has_messages(0));
+        assert!(dev.serial_interface_write_message(0, Vec::new()).unwrap());
+        assert!(dev.serial_interface_write_message(0, vec![0xAA]).unwrap());
+        let rx = read_rx_pdo(&dev);
+        assert_eq!(rx[0] & (TR | RA), RA);
+        assert_eq!(rx[1], 1);
+        assert_eq!(rx[2], 0xAA);
+        assert!(!dev.serial_interface_write_message(0, Vec::new()).unwrap());
+
+        // Mid-handshake reset clears init_request and waits for init_accepted=0 before restarting.
+        dev.serial_interface_reset_init(0);
+        feed_tx_pdo(&mut dev, TA | RR, &[]);
+        assert!(!dev.serial_interface_initialize(0));
+        feed_tx_pdo(&mut dev, TA | RR | INIT_ACC, &[]);
+        dev.serial_interface_reset_init(0);
+        assert_eq!(read_rx_pdo(&dev)[0] & INIT_REQ, 0);
+        assert!(!dev.serial_interface_initialize(0));
+        feed_tx_pdo(&mut dev, 0, &[]);
+        assert!(!dev.serial_interface_initialize(0));
+        assert_eq!(read_rx_pdo(&dev)[0] & INIT_REQ, INIT_REQ);
     }
 }
 

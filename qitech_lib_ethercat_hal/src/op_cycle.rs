@@ -26,7 +26,7 @@ use crate::op_recovery::RecoveryWriteKind;
 use crate::op_recovery::RecoveryWriteOutcome;
 
 pub(crate) const OP_MASK_STALE_THRESHOLD: Duration = Duration::from_millis(100);
-const MAX_RESCUED_RETRIES: u32 = 2;
+pub(crate) const PDU_RETRY_COUNT: usize = 2;
 
 /// Configuration bounds for [`OpFailureTracker`] and [`should_abort_op_cycle`].
 #[derive(Clone, Copy, Debug)]
@@ -88,15 +88,11 @@ pub(crate) struct OpFailureTracker {
 
 impl OpFailureTracker {
     pub(crate) fn new(limits: OpFailureLimits) -> Self {
-        let clamped_limits = OpFailureLimits {
-            op_mask_stale_threshold: limits.op_mask_stale_threshold.max(OP_MASK_STALE_THRESHOLD),
-            ..limits
-        };
         Self {
             consecutive_failures: 0,
             first_failure_at: None,
-            stable_tx_rx_cycles: clamped_limits.required_stable_cycles,
-            limits: clamped_limits,
+            stable_tx_rx_cycles: limits.required_stable_cycles,
+            limits,
         }
     }
 
@@ -274,21 +270,22 @@ fn should_abort_op_cycle(
 }
 
 /// Whether a failed `tx_rx_dc` may succeed on the next cycle. Errors `tx_rx_dc` can't
-/// transiently recover from (state transitions, SDO, EEPROM, socket death) remain fatal.
+/// return (state transitions, SDO, EEPROM, WKC) are fatal so they don't go unnoticed if
+/// that changes.
 pub(crate) fn is_retryable(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Timeout(_)
-            | Error::Wire(_)
-            | Error::WorkingCounter { .. }
-            | Error::Pdu(
-                PduError::Decode
-                    | PduError::InvalidIndex(_)
-                    | PduError::Validation(_)
-                    | PduError::InvalidFrameState
-                    | PduError::SwapState
-            )
-    )
+    match error {
+        // Lost, late or garbled reply
+        Error::Timeout(_) | Error::Wire(_) => true,
+        Error::Pdu(PduError::Decode | PduError::InvalidIndex(_) | PduError::Validation(_)) => true,
+        // No free frame slot. Either briefly, or because the TX/RX thread stopped, which
+        // handle_op checks separately.
+        Error::Pdu(PduError::InvalidFrameState | PduError::SwapState) => true,
+        // The PDI doesn't fit a frame, which recurs every cycle
+        Error::Pdu(PduError::TooLong | PduError::CreateFrame | PduError::Ethernet) => false,
+        // SendFrame, ReceiveFrame and PartialSend end the TX/RX task instead of reaching
+        // tx_rx_dc, so they show up as the TX/RX thread exiting
+        _ => false,
+    }
 }
 
 pub(crate) fn compute_subdevice_op_mask(states: &[SubDeviceState], addresses: &[u16]) -> u32 {
@@ -304,7 +301,7 @@ pub(crate) fn compute_subdevice_op_mask(states: &[SubDeviceState], addresses: &[
 }
 
 /// Estimates how many internal PDU retries `tx_rx_dc` needed before succeeding, capped to
-/// `RetryBehaviour::Count(2)`. Returns `0` for normal cycles below `pdu_timeout`.
+/// `RetryBehaviour::Count(PDU_RETRY_COUNT)`. Returns `0` for normal cycles below `pdu_timeout`.
 pub(crate) fn compute_rescued_retries(elapsed: Duration, pdu_timeout: Duration) -> u32 {
     let timeout_ns = pdu_timeout.as_nanos();
     if timeout_ns == 0 {
@@ -314,7 +311,7 @@ pub(crate) fn compute_rescued_retries(elapsed: Duration, pdu_timeout: Duration) 
     if elapsed_ns < timeout_ns {
         return 0;
     }
-    (elapsed_ns / timeout_ns).min(u128::from(MAX_RESCUED_RETRIES)) as u32
+    (elapsed_ns / timeout_ns).min(PDU_RETRY_COUNT as u128) as u32
 }
 
 /// Reads `/sys/class/net/<iface>/carrier` into a stack buffer with zero heap allocation.
@@ -495,7 +492,7 @@ fn log_recovery_event(
                 error_flag,
                 ?status_code,
                 %reason,
-                "subdevice entered permanent OP recovery lockout; aborting OP loop for bus re-init"
+                "subdevice entered permanent OP recovery lockout; aborting OP loop"
             );
             Some(PermanentSubdeviceLockout {
                 index,
@@ -554,7 +551,7 @@ fn log_inspect_decision(addr: u16, decision: InspectDecision) {
                     device_address = format_args!("{addr:#06x}"),
                     inspect_failures,
                     %error,
-                    "transient AL status register read failure during OP recovery inspect; retrying"
+                    "transient AL register read failure during OP recovery inspect; retrying"
                 );
             }
         }
@@ -643,6 +640,15 @@ mod tests {
             Duration::from_millis(1),
             &limits
         ));
+        assert!(should_abort_op_cycle(
+            &Error::WorkingCounter {
+                expected: 1,
+                received: 0,
+            },
+            1,
+            Duration::from_millis(1),
+            &limits
+        ));
 
         let no_cap = test_limits(50, 5, None, OP_MASK_STALE_THRESHOLD);
         assert!(!should_abort_op_cycle(
@@ -697,7 +703,7 @@ mod tests {
         );
         assert!(tracker.is_stable_for_recovery());
 
-        // Raised watchdog stale threshold delays stale marking; sub-100ms values clamp to 100ms.
+        // Raised watchdog delays stale marking; shorter watchdogs (e.g. 50 ms) are NOT clamped up to 100 ms.
         let mut raised = OpFailureTracker::new(test_limits(
             3,
             100,
@@ -719,22 +725,22 @@ mod tests {
                 .mark_op_mask_stale
         );
 
-        let mut floored = OpFailureTracker::new(test_limits(
+        let mut shorter = OpFailureTracker::new(test_limits(
             3,
             100,
             Some(Duration::from_secs(5)),
-            Duration::from_millis(20),
+            Duration::from_millis(50),
         ));
         assert!(
-            !floored
-                .record_failure(t0, t0 + Duration::from_millis(99), &timeout)
+            !shorter
+                .record_failure(t0, t0 + Duration::from_millis(49), &timeout)
                 .mark_op_mask_stale
         );
         assert!(
-            floored
+            shorter
                 .record_failure(
-                    t0 + Duration::from_millis(99),
-                    t0 + Duration::from_millis(100),
+                    t0 + Duration::from_millis(49),
+                    t0 + Duration::from_millis(50),
                     &timeout,
                 )
                 .mark_op_mask_stale

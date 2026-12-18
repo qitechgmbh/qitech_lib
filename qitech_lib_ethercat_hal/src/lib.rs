@@ -24,7 +24,7 @@ use sdo::{SdoIndex, SdoReadRequest, SdoRequest};
 use std::cell::UnsafeCell;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, OnceLock, mpsc::Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ use crate::device::Module;
 pub use bitvec;
 pub use qitech_lib_ethercat_hal_derive::{EthercatDevice, PdoObject, RxPdo, TxPdo};
 
+const OP_ERROR_CHANNEL_CAPACITY: usize = 256;
+
 #[derive(Debug, Clone)]
 pub enum OpCycleFailure {
     /// `tx_rx` returned an error
@@ -45,6 +47,11 @@ pub enum OpCycleFailure {
     RescuedRetry,
     /// The TX/RX thread has stopped, so no frame goes out again. Always fatal.
     TxRxThreadExited(String),
+    /// A subdevice entered permanent OP recovery lockout and aborted the OP loop. Always fatal.
+    SubdeviceLockedOut {
+        device_address: Option<u16>,
+        reason: String,
+    },
 }
 
 /// Sent to the client for every failed or retry-rescued `tx_rx` in OP.
@@ -122,8 +129,8 @@ where
     /// `ChangeState`/`Shutdown` the current arm cannot honour.
     diagnostic_channel: Receiver<DiagnosticRequest>,
     transition_log: TransitionLog,
-    /// Reports failed `tx_rx` cycles in OP to the application
-    op_error_tx: Sender<OpCycleError>,
+    /// Bounded non-blocking channel reporting failed/retried `tx_rx` cycles in OP to the client
+    op_error_tx: SyncSender<OpCycleError>,
     /// Elapsed failure duration before cached OP masks are cleared to stale
     op_mask_stale_threshold: Duration,
     /// Active SyncManager watchdogs tracked for SafeOp `0x001F` fallback and stale threshold
@@ -158,7 +165,7 @@ where
         subdevice_op_mask: Arc<AtomicU32>,
         inputs_ready: Arc<AtomicBool>,
         transition_log: TransitionLog,
-        op_error_tx: Sender<OpCycleError>,
+        op_error_tx: SyncSender<OpCycleError>,
     ) -> Self {
         Self {
             cycle,
@@ -934,10 +941,12 @@ pub struct MasterConfiguration {
     pub pdu_timeout: Duration,
     /// Bounded live `SAFE-OP -> OP` recovery policy in OP.
     pub op_recovery: OpRecoveryConfig,
-    /// Optional default SyncManager watchdog (`0x0420`) applied to subdevices before `SafeOp`.
-    /// Defaults to `None`, leaving each subdevice at its factory watchdog unless configured.
-    /// Subdevices that reject the raised value with AL status `0x001F` automatically revert to
-    /// their previously read factory register value.
+    /// Optional minimum SyncManager watchdog (`0x0420`) applied to subdevices before `SafeOp`.
+    /// Only raises active watchdogs shorter than this duration (`Duration::ZERO` is a no-op;
+    /// never lowers an existing register value). Defaults to `None`, leaving each subdevice's
+    /// current `0x0420` register untouched (note: values written by an earlier run persist in
+    /// the ESC until power cycle). Subdevices that reject a raised value with AL status `0x001F`
+    /// automatically restore their previously read pre-write register value.
     pub default_sync_manager_watchdog: Option<Duration>,
 }
 
@@ -966,7 +975,7 @@ pub fn init_ethercat(
     use std::sync::atomic::AtomicU8;
     let (tx, rx) = mpsc::channel();
     let (diagnostic_tx, diagnostic_rx) = mpsc::channel();
-    let (op_error_tx, op_error_rx) = mpsc::channel();
+    let (op_error_tx, op_error_rx) = mpsc::sync_channel(OP_ERROR_CHANNEL_CAPACITY);
     let transition_log = TransitionLog::new();
     let mailbox = Arc::new(Mailbox {
         data: [0u8; ETHERCAT_TX_RX_SIZE].into(),

@@ -314,17 +314,38 @@ impl ConfiguredWatchdog {
     }
 }
 
-/// Applies `target_duration` to every subdevice whose factory SyncManager watchdog (`0x0420`)
-/// is active (`> 0`) and shorter than `target_duration`. Subdevices without an accessible
-/// `0x0420` register (`WorkingCounter`) are skipped cleanly. Already-modified subdevices are
-/// appended into `configured` immediately so a mid-bus transport error never drops them from
-/// `0x001F` SafeOp fallback probing.
+/// Pure decision for whether to raise an active SyncManager watchdog (`0x0420`).
+/// Enforces the safety invariant: never lower an existing watchdog, never write `0` ticks,
+/// and skip subdevices whose watchdog is disabled (`0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WatchdogWriteDecision {
+    Skip,
+    KeepExisting,
+    Write(u16),
+}
+
+fn decide_watchdog_action(original_ticks: u16, target_ticks: u16) -> WatchdogWriteDecision {
+    if original_ticks == 0 || target_ticks == 0 {
+        WatchdogWriteDecision::Skip
+    } else if original_ticks >= target_ticks {
+        WatchdogWriteDecision::KeepExisting
+    } else {
+        WatchdogWriteDecision::Write(target_ticks)
+    }
+}
+
+/// Applies `target_duration` as a minimum floor to every subdevice whose active SyncManager
+/// watchdog (`0x0420`) is `> 0` and shorter than `target_duration`. Subdevices without an
+/// accessible `0x0420` register (`WorkingCounter`) are skipped and downgrade coverage to
+/// [`WatchdogBusCoverage::Partial`]. Modified subdevices (including ambiguous transport write
+/// failures) are appended into `configured` immediately so SafeOp `0x001F` probing can restore
+/// their pre-write register value.
 pub(crate) fn apply_default_sync_manager_watchdogs(
     group: &SubDeviceGroup<MAX_SUBDEVICES, PDI_LEN>,
     maindevice: &MainDevice,
     target_duration: Duration,
     configured: &mut Vec<ConfiguredWatchdog>,
-) -> Result<(), ChannelError> {
+) -> Result<WatchdogBusCoverage, ChannelError> {
     get_async_runtime().block_on(apply_default_watchdogs_to_group(
         group,
         maindevice,
@@ -336,7 +357,7 @@ pub(crate) fn apply_default_sync_manager_watchdogs(
 /// Probes `PreOp+PDI -> SafeOp` on subdevices whose SyncManager watchdog was modified before
 /// calling `group.into_safe_op()`. Any subdevice rejecting the raised value with AL status
 /// `0x001F` (`InvalidWatchdogConfiguration`) is acknowledged, restored to its previously read
-/// factory `0x0420` register value, and re-requested into `SafeOp` without stalling the 20 s
+/// pre-write `0x0420` register value, and re-requested into `SafeOp` without stalling the 20 s
 /// group transition timeout.
 pub(crate) fn probe_safeop_with_watchdog_fallback(
     maindevice: &MainDevice<'_>,
@@ -361,8 +382,8 @@ pub(crate) fn probe_safeop_with_watchdog_fallback(
 }
 
 /// Computes `op_mask_stale_threshold` as the minimum effective watchdog across all active
-/// subdevices (floored at [`OP_MASK_STALE_THRESHOLD`]). Keeps the 100 ms cap whenever bus
-/// coverage is [`WatchdogBusCoverage::Partial`] so uncovered terminals are not masked.
+/// subdevices when bus coverage is [`WatchdogBusCoverage::Complete`]. Keeps the conservative
+/// 100 ms cap whenever bus coverage is [`WatchdogBusCoverage::Partial`].
 pub(crate) fn compute_effective_stale_threshold(
     configured: &[ConfiguredWatchdog],
     coverage: WatchdogBusCoverage,
@@ -371,13 +392,11 @@ pub(crate) fn compute_effective_stale_threshold(
     if coverage == WatchdogBusCoverage::Partial {
         return OP_MASK_STALE_THRESHOLD;
     }
-    let min_active = configured
+    configured
         .iter()
         .filter_map(ConfiguredWatchdog::active_effective_duration)
-        .min();
-    min_active
+        .min()
         .unwrap_or(fallback_threshold)
-        .max(OP_MASK_STALE_THRESHOLD)
 }
 
 async fn apply_default_watchdogs_to_group(
@@ -385,20 +404,23 @@ async fn apply_default_watchdogs_to_group(
     maindevice: &MainDevice<'_>,
     target_duration: Duration,
     configured: &mut Vec<ConfiguredWatchdog>,
-) -> Result<(), ChannelError> {
+) -> Result<WatchdogBusCoverage, ChannelError> {
+    let mut coverage = WatchdogBusCoverage::Complete;
     for subdevice in group.iter(maindevice) {
-        if let Some(entry) = apply_default_watchdog_to_subdevice(subdevice, target_duration).await?
-        {
-            configured.push(entry);
+        if !apply_default_watchdog_to_subdevice(subdevice, target_duration, configured).await? {
+            coverage = WatchdogBusCoverage::Partial;
         }
     }
-    Ok(())
+    Ok(coverage)
 }
 
+/// Returns `Ok(true)` when the subdevice's watchdog state is fully known (`Complete` coverage),
+/// or `Ok(false)` when `0x0420` returned `WorkingCounter` (unknown watchdog -> `Partial`).
 async fn apply_default_watchdog_to_subdevice(
     subdevice: SubDeviceRef<'_, &SubDevice>,
     target_duration: Duration,
-) -> Result<Option<ConfiguredWatchdog>, ChannelError> {
+    configured: &mut Vec<ConfiguredWatchdog>,
+) -> Result<bool, ChannelError> {
     let device_address = subdevice.configured_address();
     let divider = classify_watchdog_divider_read(
         subdevice
@@ -411,54 +433,82 @@ async fn apply_default_watchdog_to_subdevice(
             .await,
     )?
     else {
-        return Ok(None);
+        return Ok(false);
     };
 
-    if original_ticks == 0 {
-        return Ok(None);
-    }
-
     let target_ticks = compute_sync_manager_watchdog_ticks(target_duration, divider);
-    if original_ticks >= target_ticks {
-        return Ok(Some(ConfiguredWatchdog::unchanged(
-            device_address,
-            subdevice.name().to_string(),
-            divider,
-            original_ticks,
-        )));
+    match decide_watchdog_action(original_ticks, target_ticks) {
+        WatchdogWriteDecision::Skip => return Ok(true),
+        WatchdogWriteDecision::KeepExisting => {
+            configured.push(ConfiguredWatchdog::unchanged(
+                device_address,
+                subdevice.name().to_string(),
+                divider,
+                original_ticks,
+            ));
+            return Ok(true);
+        }
+        WatchdogWriteDecision::Write(_) => {}
     }
 
-    let write_outcome = classify_watchdog_register_result(
+    let write_res = classify_watchdog_register_result(
         subdevice
             .register_write::<u16>(RegisterAddress::SyncManagerWatchdog, target_ticks)
             .await,
-    )?;
+    );
+    let write_outcome = match write_res {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            // The write may have reached the ESC before the reply timed out: record it so
+            // SafeOp probing still inspects and can restore `original_ticks` on 0x001F.
+            configured.push(ConfiguredWatchdog::new(
+                device_address,
+                subdevice.name().to_string(),
+                divider,
+                Some(original_ticks),
+                target_ticks,
+            ));
+            return Err(err);
+        }
+    };
     if matches!(write_outcome, WatchdogRegisterAccess::Unsupported) {
-        return Ok(Some(ConfiguredWatchdog::unchanged(
+        configured.push(ConfiguredWatchdog::unchanged(
             device_address,
             subdevice.name().to_string(),
             divider,
             original_ticks,
-        )));
+        ));
+        return Ok(true);
     }
+
+    let readback_ticks = match classify_watchdog_register_result(
+        subdevice
+            .register_read::<u16>(RegisterAddress::SyncManagerWatchdog)
+            .await,
+    )? {
+        WatchdogRegisterAccess::Value(ticks) if ticks > 0 => ticks,
+        _ => target_ticks,
+    };
 
     let entry = ConfiguredWatchdog::new(
         device_address,
         subdevice.name().to_string(),
         divider,
         Some(original_ticks),
-        target_ticks,
+        readback_ticks,
     );
     tracing::debug!(
         device_address = format_args!("{device_address:#06x}"),
         name = entry.name(),
         watchdog_divider = divider,
         original_ticks,
-        watchdog_ticks = target_ticks,
+        requested_ticks = target_ticks,
+        watchdog_ticks = readback_ticks,
         effective_ms = entry.effective_duration.as_millis() as u64,
-        "applied default SyncManager watchdog"
+        "applied minimum SyncManager watchdog"
     );
-    Ok(Some(entry))
+    configured.push(entry);
+    Ok(true)
 }
 
 struct WatchdogRevertSummary {
@@ -616,9 +666,19 @@ impl WatchdogProbeState {
             return;
         };
         let current = *slot;
-        let Ok(raw_status) = res else {
-            maybe_retry_timed_out_preop_ack(slot, entry, now);
-            return;
+        let raw_status = match res {
+            Ok(raw_status) => raw_status,
+            Err(err) => {
+                tracing::warn!(
+                    device_address = format_args!("{:#06x}", entry.device_address()),
+                    name = entry.name(),
+                    phase = ?current,
+                    %err,
+                    "failed to read AL status during watchdog probe; retrying"
+                );
+                maybe_retry_timed_out_preop_ack(slot, entry, now);
+                return;
+            }
         };
 
         let (state, error_flag) = decode_al_status(raw_status);
@@ -834,6 +894,14 @@ fn compute_sync_manager_watchdog_ticks(duration: Duration, watchdog_divider: u16
     // ETG.1000.4 section 6.3: one watchdog tick is (wdiv + 2) * 40 ns at the 25 MHz ESC clock.
     let tick_ns = (u128::from(watchdog_divider) + 2) * 40;
     let ticks = (duration.as_nanos() + tick_ns / 2) / tick_ns;
+    if ticks > u128::from(u16::MAX) {
+        tracing::warn!(
+            requested_ms = duration.as_millis() as u64,
+            watchdog_divider,
+            clamped_ticks = u16::MAX,
+            "requested SyncManager watchdog exceeds 16-bit ESC register maximum; clamping"
+        );
+    }
     ticks.clamp(1, u128::from(u16::MAX)) as u16
 }
 
@@ -861,8 +929,10 @@ mod tests {
     use super::WatchdogProbeOp;
     use super::WatchdogProbeOutcome;
     use super::WatchdogProbeState;
+    use super::WatchdogWriteDecision;
     use super::compute_effective_stale_threshold;
     use super::compute_sync_manager_watchdog_ticks;
+    use super::decide_watchdog_action;
     use super::watchdog_ticks_to_duration;
 
     fn make_entry(
@@ -887,7 +957,7 @@ mod tests {
     }
 
     #[test]
-    fn watchdog_ticks_roundtrip_and_clamps_hardware_bounds() {
+    fn watchdog_ticks_roundtrip_and_safety_decision_invariant() {
         assert_eq!(
             compute_sync_manager_watchdog_ticks(Duration::from_millis(400), 1248),
             8000
@@ -903,6 +973,22 @@ mod tests {
         assert_eq!(
             compute_sync_manager_watchdog_ticks(Duration::ZERO, DEFAULT_WATCHDOG_DIVIDER),
             0
+        );
+
+        // Safety invariant: skip disabled (0) or zero target, never lower existing, only raise.
+        assert_eq!(decide_watchdog_action(0, 4000), WatchdogWriteDecision::Skip);
+        assert_eq!(decide_watchdog_action(1000, 0), WatchdogWriteDecision::Skip);
+        assert_eq!(
+            decide_watchdog_action(4000, 4000),
+            WatchdogWriteDecision::KeepExisting
+        );
+        assert_eq!(
+            decide_watchdog_action(5000, 4000),
+            WatchdogWriteDecision::KeepExisting
+        );
+        assert_eq!(
+            decide_watchdog_action(1000, 4000),
+            WatchdogWriteDecision::Write(4000)
         );
 
         // Requesting 30 s clamps hardware to u16::MAX (6.5535 s at default divider), not 30 s.
@@ -923,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn effective_stale_threshold_enforces_complete_coverage_reverts_and_100ms_floor() {
+    fn effective_stale_threshold_enforces_complete_coverage_and_tracks_shortest_watchdog() {
         let accepted = make_entry(0x1001, Some(1000), 4000);
         let mut reverted_300 = make_entry(0x1002, Some(3000), 4000);
         reverted_300.mark_reverted();
@@ -955,13 +1041,14 @@ mod tests {
             ),
             ms(300)
         );
+        // A terminal with a 50 ms watchdog must keep stale threshold at 50 ms (never clamp up to 100 ms).
         assert_eq!(
             compute_effective_stale_threshold(
                 &[reverted_50],
                 WatchdogBusCoverage::Complete,
                 ms(100)
             ),
-            ms(100)
+            ms(50)
         );
 
         // An unsettled probe timeout must downgrade coverage to Partial (capping threshold to 100 ms).
