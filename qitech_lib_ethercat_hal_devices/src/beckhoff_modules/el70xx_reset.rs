@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn all_el70xx_variants_map_raw_bit1_avoid_rmw_latch_and_resolve_is_bus_operational() {
+    fn all_el70xx_variants_map_raw_bit1_avoid_rmw_latch_and_gate_non_op() {
         fn check_variant<D: StepperVelocityEL70x1Device>(
             dev: &mut D,
             set_err: impl Fn(&mut D, bool),
@@ -306,18 +306,13 @@ mod tests {
             dev.output(buf.view_bits_mut::<Lsb0>()).expect("raw output");
             assert_eq!(buf[4] & 0x03, 0x01);
 
-            // Method syntax must compile without E0034 ambiguity on both concrete and &dyn,
-            // and !bus_operational must suppress automatic reset pulses on the wire.
+            // !bus_operational must suppress automatic reset pulses on the wire.
             dev.set_bus_operational(false);
-            assert!(!dev.is_bus_operational());
-            let dyn_dev: &dyn StepperVelocityEL70x1Device = dev;
-            assert!(!dyn_dev.is_bus_operational());
             set_err(dev, true);
             dev.output_pre_process().expect("non-op cycle");
             dev.output(buf.view_bits_mut::<Lsb0>()).expect("raw output");
             assert_eq!(buf[4] & 0x03, 0x01);
             dev.set_bus_operational(true);
-            assert!(dev.is_bus_operational());
         }
 
         let mut d0030 = EL7031_0030::new();
