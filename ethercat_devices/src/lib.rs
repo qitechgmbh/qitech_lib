@@ -1,4 +1,9 @@
-mod device;
 mod config;
-pub use device::*;
+mod device;
+
 pub use config::*;
+pub use device::*;
+
+mod el200x;
+
+pub use el200x::*;

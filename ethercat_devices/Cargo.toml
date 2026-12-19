@@ -3,9 +3,13 @@ name = "qitech_beckhoff_devices"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "High-level API for Beckhoff EtherCAT terminal process data."
+description = "High-level API for Beckhoff EtherCAT terminal process data and configuration."
 
 [dependencies]
 bitvec.workspace = true
+
+[dev-dependencies]
+ethercrab.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lib]

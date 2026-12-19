@@ -150,7 +150,10 @@ pub trait EthercatDevice {
     ///
     /// Prepared data must not be assumed to have been transmitted successfully.
     /// Instead, the result of transmittion needs to be checked in [EthercatDevice::post_rx].
-    fn pre_rx(&mut self, ctx: &CycleContext, pdo: &mut PdoBits);
+    ///
+    /// If the device only communicates other via Tx, ie. device to master, this method can be left empty.
+    #[allow(unused_variables)]
+    fn pre_rx(&mut self, ctx: &CycleContext, pdo: &mut PdoBits) {}
 
     /// Processes the outcome of the RxPDO exchange.
     ///
@@ -161,16 +164,14 @@ pub trait EthercatDevice {
     ///
     /// If the device is stateless, i.e. it only represents a high-level view over
     /// the Tx and Rx data, this method can be left empty.
-    fn post_rx(
-        &mut self,
-        ctx: &CycleContext,
-        result: Result<(), PdoExchangeError>,
-    ) {}
+    #[allow(unused_variables)]
+    fn post_rx(&mut self, ctx: &CycleContext, result: Result<(), PdoExchangeError>) {}
 
     /// Prepares device state for the upcoming TxPDO exchange.
     ///
     /// If the device is stateless, i.e. it only represents a high-level view over
     /// the Tx and Rx data, this method can be left empty.
+    #[allow(unused_variables)]
     fn pre_tx(&mut self, ctx: &CycleContext) {}
 
     /// Processes the outcome of the TxPDO exchange and update
@@ -178,9 +179,35 @@ pub trait EthercatDevice {
     ///
     /// On successful exchanges, the incoming process data is passed.
     /// On failure, no process data is provided.
-    fn post_tx(
-        &mut self,
-        ctx: &CycleContext,
-        result: Result<&PdoBits, PdoExchangeError>,
-    );
+    ///
+    /// If the device only communicates other via Rx, ie. master to device, this method can be left empty.
+    #[allow(unused_variables)]
+    fn post_tx(&mut self, ctx: &CycleContext, result: Result<&PdoBits, PdoExchangeError>) {}
+}
+
+/// Provides read access to a device's input channels.
+///
+/// `View` distinguishes between different input representations,
+/// such as digital, analog, or raw process data.
+/// The default view is `()`.
+pub trait InputAccess<View = ()> {
+    /// The input representation associated with this view.
+    type Inputs: ?Sized;
+
+    /// Returns a reference to the device's inputs.
+    fn inputs(&self) -> &Self::Inputs;
+}
+
+/// Provides mutable access to a device's output channels.
+///
+/// `View` distinguishes between different output representations,
+/// such as digital, analog, or raw process data.
+/// The default view is `()`.
+pub trait OutputAccess<View = ()> {
+    /// The output representation associated with this view.
+    type Outputs: ?Sized;
+
+    /// Returns a mutable reference to the device's outputs,
+    /// allowing modification before transmission to the device.
+    fn outputs_mut(&mut self) -> &mut Self::Outputs;
 }

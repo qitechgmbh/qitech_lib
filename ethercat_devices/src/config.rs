@@ -8,7 +8,6 @@ pub struct SdoWrite {
 }
 
 impl SdoWrite {
-
     /// Returns the data being written as a slice.
     pub fn data(&self) -> &[u8] {
         &self.data[..self.len as usize]
@@ -25,9 +24,7 @@ pub enum ConfigError {
     },
 
     /// A combination of configuration parameters is invalid.
-    InvalidCombination {
-        reason: String,
-    },
+    InvalidCombination { reason: String },
 }
 
 /// A high-level device configuration.
@@ -57,12 +54,7 @@ pub struct ConfigBuilder {
 }
 
 impl ConfigBuilder {
-    fn write_bytes(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        data: &[u8],
-    ) -> &mut Self {
+    fn write_bytes(&mut self, index: u16, subindex: u8, data: &[u8]) -> &mut Self {
         let mut buf = [0; 8];
         buf[..data.len()].copy_from_slice(data);
 
@@ -75,66 +67,31 @@ impl ConfigBuilder {
         self
     }
 
-    pub fn write_bool(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        value: bool,
-    ) -> &mut Self {
+    pub fn write_bool(&mut self, index: u16, subindex: u8, value: bool) -> &mut Self {
         self.write_u8(index, subindex, u8::from(value))
     }
 
-    pub fn write_u8(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        value: u8,
-    ) -> &mut Self {
+    pub fn write_u8(&mut self, index: u16, subindex: u8, value: u8) -> &mut Self {
         self.write_bytes(index, subindex, &[value])
     }
 
-    pub fn write_u16(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        value: u16,
-    ) -> &mut Self {
+    pub fn write_u16(&mut self, index: u16, subindex: u8, value: u16) -> &mut Self {
         self.write_bytes(index, subindex, &value.to_le_bytes())
     }
 
-    pub fn write_u32(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        value: u32,
-    ) -> &mut Self {
+    pub fn write_u32(&mut self, index: u16, subindex: u8, value: u32) -> &mut Self {
         self.write_bytes(index, subindex, &value.to_le_bytes())
     }
 
-    pub fn write_i16(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        value: i16,
-    ) -> &mut Self {
+    pub fn write_i16(&mut self, index: u16, subindex: u8, value: i16) -> &mut Self {
         self.write_bytes(index, subindex, &value.to_le_bytes())
     }
 
-    pub fn write_i32(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        value: i32,
-    ) -> &mut Self {
+    pub fn write_i32(&mut self, index: u16, subindex: u8, value: i32) -> &mut Self {
         self.write_bytes(index, subindex, &value.to_le_bytes())
     }
 
-    pub fn write_f32(
-        &mut self,
-        index: u16,
-        subindex: u8,
-        value: f32,
-    ) -> &mut Self {
+    pub fn write_f32(&mut self, index: u16, subindex: u8, value: f32) -> &mut Self {
         self.write_bytes(index, subindex, &value.to_le_bytes())
     }
 
@@ -189,9 +146,11 @@ mod tests {
 
             let mut config = ConfigBuilder::default();
 
-            config
-                .write_bool(0x8000, 0x01, self.enabled)
-                .write_u16(0x8000, 0x02, self.sample_count);
+            config.write_bool(0x8000, 0x01, self.enabled).write_u16(
+                0x8000,
+                0x02,
+                self.sample_count,
+            );
 
             Ok(config.into_sdo_writes())
         }
@@ -201,7 +160,6 @@ mod tests {
     fn test_sdo_write_u16() {
         let mut config = ConfigBuilder::default();
         config.write_u16(0x8000, 0x01, 1234);
-
 
         let writes = config.into_sdo_writes();
         let write = &writes[0];
@@ -235,10 +193,7 @@ mod tests {
 
     #[test]
     fn test_invalid_device_config() {
-        let result = ExampleDevice
-            .config()
-            .sample_count(0)
-            .into_sdo_writes();
+        let result = ExampleDevice.config().sample_count(0).into_sdo_writes();
 
         assert!(matches!(
             result,
