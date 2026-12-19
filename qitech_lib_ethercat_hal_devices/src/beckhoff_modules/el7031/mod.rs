@@ -14,6 +14,7 @@ use qitech_lib_ethercat_hal::{
 };
 use qitech_lib_ethercat_hal_derive::EthercatDevice;
 
+use super::el70xx_reset::El70xxErrorReset;
 use super::{
     EthercatDeviceIdentity, EthercatDeviceProcessing, IdentifiedDevice, NewEthercatDevice,
 };
@@ -24,6 +25,8 @@ pub struct EL7031 {
     pub rxpdo: EL7031RxPdo,
     pub configuration: EL7031Configuration,
     pub counter_wrapper: CounterWrapperU16U128,
+    bus_operational: bool,
+    error_reset: El70xxErrorReset,
 }
 
 impl EthercatDeviceProcessing for EL7031 {
@@ -63,10 +66,9 @@ impl EthercatDeviceProcessing for EL7031 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        // reset errors
-        if stm_status.error {
-            stm_control.reset = true;
-        }
+        stm_control.reset = self
+            .error_reset
+            .next_reset_bit(stm_status.error, self.bus_operational);
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -88,6 +90,10 @@ impl EthercatDeviceProcessing for EL7031 {
 
         Ok(())
     }
+
+    fn set_bus_operational(&mut self, operational: bool) {
+        self.bus_operational = operational;
+    }
 }
 
 impl NewEthercatDevice for EL7031 {
@@ -98,6 +104,8 @@ impl NewEthercatDevice for EL7031 {
             rxpdo: configuration.rxpdo_assignment(),
             configuration,
             counter_wrapper: CounterWrapperU16U128::new(),
+            bus_operational: true,
+            error_reset: El70xxErrorReset::default(),
         }
     }
 }
@@ -125,6 +133,7 @@ impl StepperVelocityEL70x1Device for EL7031 {
 
                 match &mut self.rxpdo.stm_control {
                     Some(stm_control) => {
+                        self.error_reset.set_manual(value.reset);
                         stm_control.enable = value.enable;
                         stm_control.reduce_torque = value.reduce_torque;
                         stm_control.reset = value.reset;
@@ -220,7 +229,7 @@ impl StepperVelocityEL70x1Device for EL7031 {
                     velocity: stm_velocity.velocity,
                     enable: stm_control.enable,
                     reduce_torque: stm_control.reduce_torque,
-                    reset: stm_control.reset,
+                    reset: self.error_reset.manual(),
                     set_counter: self.counter_wrapper.get_override(),
                 })
             }
@@ -362,5 +371,68 @@ impl IdentifiedDevice for EL7031 {
             product: 0x1b773052,
             revisions: &[0x1A0000, 0x190000],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EL70x1OperationMode;
+    use super::EL7031;
+    use super::EthercatDeviceProcessing;
+    use super::NewEthercatDevice;
+    use super::StepperVelocityEL70x1Device;
+    use super::StepperVelocityEL70x1Output;
+    use bitvec::order::Lsb0;
+    use bitvec::view::BitView;
+    use qitech_lib_ethercat_hal::device::EthercatDevice;
+
+    fn rx_pdo_bytes(dev: &mut EL7031) -> [u8; 8] {
+        let mut buf = [0u8; 8];
+        dev.output_pre_process()
+            .expect("EL7031 default PDO assignment supports output_pre_process");
+        dev.output(buf.view_bits_mut::<Lsb0>())
+            .expect("8-byte buffer fits EL7031 RxPDO");
+        buf
+    }
+
+    #[test]
+    fn output_pre_process_maps_error_reset_to_control_bit_1_without_clobbering_velocity() {
+        let mut dev = EL7031::new();
+        dev.configuration.stm_features.operation_mode = EL70x1OperationMode::DirectVelocity;
+        dev.set_output(
+            0,
+            StepperVelocityEL70x1Output {
+                velocity: 1234,
+                enable: true,
+                reduce_torque: false,
+                reset: false,
+                set_counter: None,
+            },
+        )
+        .expect("port 0 is valid on EL7031");
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        let idle = rx_pdo_bytes(&mut dev);
+        assert_eq!(idle[4] & 0x03, 0x01);
+        assert_eq!(i16::from_le_bytes([idle[6], idle[7]]), 1234);
+
+        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+        let pulse = rx_pdo_bytes(&mut dev);
+        assert_eq!(pulse[4] & 0x03, 0x03);
+        assert_eq!(i16::from_le_bytes([pulse[6], pulse[7]]), 1234);
+
+        // RMW setter during active 10 ms auto-pulse must NOT latch manual_reset high.
+        dev.set_enabled(0, true);
+        assert!(!dev.get_output(0).unwrap().reset);
+        dev.txpdo.stm_status.as_mut().unwrap().error = false;
+        let post_rmw = rx_pdo_bytes(&mut dev);
+        assert_eq!(post_rmw[4] & 0x03, 0x01);
+        assert_eq!(i16::from_le_bytes([post_rmw[6], post_rmw[7]]), 1234);
+
+        dev.set_bus_operational(false);
+        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+        let non_op = rx_pdo_bytes(&mut dev);
+        assert_eq!(non_op[4] & 0x03, 0x01);
+        dev.set_bus_operational(true);
     }
 }

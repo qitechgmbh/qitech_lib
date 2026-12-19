@@ -2,6 +2,7 @@ use coe::EL7041_0052Configuration;
 use qitech_lib_ethercat_hal::{DeviceError, PdoError};
 use qitech_lib_ethercat_hal_derive::EthercatDevice;
 
+use super::el70xx_reset::El70xxErrorReset;
 use super::{
     EthercatDeviceIdentity, EthercatDeviceProcessing, IdentifiedDevice, NewEthercatDevice,
 };
@@ -27,6 +28,8 @@ pub struct EL7041_0052 {
 
     // encoder wrapping
     pub counter_wrapper: CounterWrapperU16U128,
+    bus_operational: bool,
+    error_reset: El70xxErrorReset,
 }
 
 impl NewEthercatDevice for EL7041_0052 {
@@ -37,6 +40,8 @@ impl NewEthercatDevice for EL7041_0052 {
             rxpdo: configuration.rxpdo_assignment(),
             configuration,
             counter_wrapper: CounterWrapperU16U128::new(),
+            bus_operational: true,
+            error_reset: El70xxErrorReset::default(),
         }
     }
 }
@@ -79,10 +84,9 @@ impl EthercatDeviceProcessing for EL7041_0052 {
             None => return Err(PdoError::MissingObject("stm_control").into()),
         };
 
-        // reset errors
-        if stm_status.error {
-            stm_control.reset = true;
-        }
+        stm_control.reset = self
+            .error_reset
+            .next_reset_bit(stm_status.error, self.bus_operational);
 
         // clear counter overflow/underflow flags by setting the counter to the current value
         if enc_status_compact.counter_overflow || enc_status_compact.counter_underflow {
@@ -103,6 +107,10 @@ impl EthercatDeviceProcessing for EL7041_0052 {
         }
 
         Ok(())
+    }
+
+    fn set_bus_operational(&mut self, operational: bool) {
+        self.bus_operational = operational;
     }
 }
 
@@ -129,6 +137,7 @@ impl StepperVelocityEL70x1Device for EL7041_0052 {
 
                 match &mut self.rxpdo.stm_control {
                     Some(stm_control) => {
+                        self.error_reset.set_manual(value.reset);
                         stm_control.enable = value.enable;
                         stm_control.reset = value.reset;
                         stm_control.reduce_torque = value.reduce_torque;
@@ -214,7 +223,7 @@ impl StepperVelocityEL70x1Device for EL7041_0052 {
                     velocity: stm_velocity.velocity,
                     enable: stm_control.enable,
                     reduce_torque: stm_control.reduce_torque,
-                    reset: stm_control.reset,
+                    reset: self.error_reset.manual(),
                     set_counter: self.counter_wrapper.get_override(),
                 })
             }
