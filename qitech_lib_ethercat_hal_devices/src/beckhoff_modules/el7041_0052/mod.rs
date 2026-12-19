@@ -112,10 +112,6 @@ impl EthercatDeviceProcessing for EL7041_0052 {
     fn set_bus_operational(&mut self, operational: bool) {
         self.bus_operational = operational;
     }
-
-    fn is_bus_operational(&self) -> bool {
-        self.bus_operational
-    }
 }
 
 impl StepperVelocityEL70x1Device for EL7041_0052 {

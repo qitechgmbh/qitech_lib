@@ -94,10 +94,6 @@ impl EthercatDeviceProcessing for EL7031 {
     fn set_bus_operational(&mut self, operational: bool) {
         self.bus_operational = operational;
     }
-
-    fn is_bus_operational(&self) -> bool {
-        self.bus_operational
-    }
 }
 
 impl NewEthercatDevice for EL7031 {
@@ -433,12 +429,10 @@ mod tests {
         assert_eq!(post_rmw[4] & 0x03, 0x01);
         assert_eq!(i16::from_le_bytes([post_rmw[6], post_rmw[7]]), 1234);
 
-        // Method syntax must resolve unambiguously on both concrete EL7031 and &dyn trait object.
         dev.set_bus_operational(false);
-        assert!(!dev.is_bus_operational());
-        let dyn_dev: &dyn StepperVelocityEL70x1Device = &dev;
-        assert!(!dyn_dev.is_bus_operational());
+        dev.txpdo.stm_status.as_mut().unwrap().error = true;
+        let non_op = rx_pdo_bytes(&mut dev);
+        assert_eq!(non_op[4] & 0x03, 0x01);
         dev.set_bus_operational(true);
-        assert!(dev.is_bus_operational());
     }
 }

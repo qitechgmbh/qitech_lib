@@ -95,10 +95,6 @@ impl EthercatDeviceProcessing for EL7037 {
     fn set_bus_operational(&mut self, operational: bool) {
         self.bus_operational = operational;
     }
-
-    fn is_bus_operational(&self) -> bool {
-        self.bus_operational
-    }
 }
 
 impl NewEthercatDevice for EL7037 {
