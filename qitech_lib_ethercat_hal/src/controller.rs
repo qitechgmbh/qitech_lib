@@ -9,9 +9,11 @@ use crate::ethercrab_impl::{
 };
 use crate::op_cycle::{
     OpFailureLimits, OpFailureTracker, OpStateAtomics, OpStateSnapshot, PDU_RETRY_COUNT,
-    SubdeviceOpState, compute_rescued_retries, compute_subdevice_op_mask, is_retryable,
-    read_carrier_down,
+    PermanentSubdeviceLockout, SubdeviceOpState, compute_rescued_retries,
+    compute_subdevice_op_mask, drain_recovery_events, is_retryable, read_carrier_down,
+    service_op_recovery,
 };
+use crate::op_recovery::OpRecoveryTracker;
 use crate::{
     ChannelRequests, ChannelResponse, Consumer, ETHERCAT_TX_RX_SIZE, EtherCATState, MAX_SUBDEVICES,
     PDI_LEN, PDU_STORAGE, Producer, al_diagnostics::EtherCATTransition, get_async_runtime,
@@ -87,6 +89,7 @@ struct OpLoopContext<'a, 'dev> {
 }
 
 struct OpRampState {
+    recovery: OpRecoveryTracker,
     started: Instant,
     not_all_op_cycles: u32,
 }
@@ -97,6 +100,7 @@ struct OpLoopState {
     dc_frame_pi_state: DcFramePiState,
     failure_tracker: OpFailureTracker,
     op_state: SubdeviceOpState,
+    op_recovery: OpRecoveryTracker,
     ramp: OpRampState,
 }
 
@@ -120,6 +124,7 @@ const DC_STATIC_SYNC_MIN_SAMPLES: u32 = 8;
 const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const SAFEOP_DC_WARMUP_CYCLES: u32 = 100;
 const MAX_SAFEOP_DC_WARMUP_CYCLES: u32 = 5_000;
+const OP_RAMP_RECOVERY_START_CYCLE: u32 = 500;
 
 fn safeop_dc_warmup_cycles(start_delay: Duration, target_cycle_time_us: usize) -> u32 {
     let cycle_us = (target_cycle_time_us as u128).max(1);
@@ -791,12 +796,18 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             needs_phase_align: true,
             dc_frame_pi_state,
             failure_tracker: OpFailureTracker::new(OpFailureLimits {
+                required_stable_cycles: self
+                    .current_config
+                    .op_recovery
+                    .stable_cycles_before_recovery,
                 max_consecutive_failures: self.current_config.max_consecutive_tx_rx_failures,
                 max_failure_duration: self.current_config.max_consecutive_failure_duration,
                 op_mask_stale_threshold: self.op_mask_stale_threshold,
             }),
             op_state: SubdeviceOpState::default(),
+            op_recovery: OpRecoveryTracker::new(self.current_config.op_recovery),
             ramp: OpRampState {
+                recovery: OpRecoveryTracker::new_startup_ramp(self.current_config.op_recovery),
                 started: Instant::now(),
                 not_all_op_cycles: 0,
             },
@@ -869,14 +880,16 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 state.is_all_op = true;
             }
 
-            self.observe_op_subdevices(&ctx, &mut state, &response, cycle_start);
+            self.observe_op_subdevices(&ctx, &mut state, &response, cycle_start)
+                .await?;
 
             self.publish_inputs_to_buffer(&group, ctx.maindevice);
             self.inputs_ready.store(true, Relaxed);
 
             // Inside the window already reserved for the client side, so a
             // register read costs the cycle nothing it was going to use.
-            self.service_diagnostic_request(ctx.maindevice).await;
+            self.service_op_idle_window(&ctx, &mut state, cycle_start)
+                .await?;
 
             // This gives the client side time to look at the inputs and write outputs
             // Might be a bit too tight if running < 125us but at that point it isnt really stable anyways
@@ -1018,6 +1031,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             return Ok(OpRampStatus::ReachedAllOp);
         }
 
+        if state.ramp.not_all_op_cycles >= OP_RAMP_RECOVERY_START_CYCLE {
+            self.service_op_ramp_recovery(ctx, state, &response.subdevice_states, cycle_start)
+                .await?;
+        }
+
         ctx.spinner.sleep_until(self.next_cycle);
         self.cycle_time_us
             .store(cycle_start.elapsed().as_micros() as u64, Relaxed);
@@ -1039,15 +1057,63 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         Ok(OpRampStatus::StillRamping)
     }
 
-    fn observe_op_subdevices(
+    async fn service_op_ramp_recovery(
+        &self,
+        ctx: &OpLoopContext<'_, '_>,
+        state: &mut OpLoopState,
+        subdevice_states: &[SubDeviceState],
+        cycle_start: Instant,
+    ) -> Result<(), EthercatErr> {
+        let addresses = &ctx.table.addresses[..ctx.table.count];
+        state
+            .ramp
+            .recovery
+            .observe_states(subdevice_states, cycle_start);
+        if let Some(lockout) = drain_recovery_events(&mut state.ramp.recovery, addresses, true) {
+            return Err(self
+                .abort_on_permanent_lockout(
+                    ctx,
+                    EtherCATTransition::OpRamp,
+                    state.ramp.started,
+                    lockout,
+                )
+                .await);
+        }
+        if state.ramp.recovery.has_active_work() && state.failure_tracker.is_stable_for_recovery() {
+            if !service_op_recovery(
+                &mut state.ramp.recovery,
+                ctx.maindevice,
+                addresses,
+                cycle_start,
+            )
+            .await
+            {
+                state.failure_tracker.reset_stable_cycles();
+            }
+            if let Some(lockout) = drain_recovery_events(&mut state.ramp.recovery, addresses, true)
+            {
+                return Err(self
+                    .abort_on_permanent_lockout(
+                        ctx,
+                        EtherCATTransition::OpRamp,
+                        state.ramp.started,
+                        lockout,
+                    )
+                    .await);
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_op_subdevices(
         &self,
         ctx: &OpLoopContext<'_, '_>,
         state: &mut OpLoopState,
         response: &TxRxResponse<MAX_SUBDEVICES, CycleInfo>,
         cycle_start: Instant,
-    ) {
+    ) -> Result<(), EthercatErr> {
         let addresses = &ctx.table.addresses[..ctx.table.count];
-        state.op_state.observe_and_publish(
+        let all_op = state.op_state.observe_and_publish(
             &OpStateSnapshot {
                 states: &response.subdevice_states,
                 addresses,
@@ -1059,6 +1125,107 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 op_mask: &self.subdevice_op_mask,
             },
         );
+        if !all_op || state.op_recovery.has_non_idle_slots() {
+            state
+                .op_recovery
+                .observe_states(&response.subdevice_states, cycle_start);
+            if let Some(lockout) = drain_recovery_events(&mut state.op_recovery, addresses, false) {
+                return Err(self
+                    .abort_on_permanent_lockout(
+                        ctx,
+                        EtherCATTransition::TxRx(EtherCATState::Op),
+                        cycle_start,
+                        lockout,
+                    )
+                    .await);
+            }
+        }
+        Ok(())
+    }
+
+    async fn service_op_idle_window(
+        &self,
+        ctx: &OpLoopContext<'_, '_>,
+        state: &mut OpLoopState,
+        cycle_start: Instant,
+    ) -> Result<(), EthercatErr> {
+        let did_diag_io = self.service_diagnostic_request(ctx.maindevice).await;
+        if did_diag_io
+            || !state.op_recovery.has_active_work()
+            || !state.failure_tracker.is_stable_for_recovery()
+        {
+            return Ok(());
+        }
+        let addresses = &ctx.table.addresses[..ctx.table.count];
+        if !service_op_recovery(
+            &mut state.op_recovery,
+            ctx.maindevice,
+            addresses,
+            cycle_start,
+        )
+        .await
+        {
+            state.failure_tracker.reset_stable_cycles();
+        }
+        if let Some(lockout) = drain_recovery_events(&mut state.op_recovery, addresses, false) {
+            return Err(self
+                .abort_on_permanent_lockout(
+                    ctx,
+                    EtherCATTransition::TxRx(EtherCATState::Op),
+                    cycle_start,
+                    lockout,
+                )
+                .await);
+        }
+        Ok(())
+    }
+
+    async fn abort_on_permanent_lockout(
+        &self,
+        ctx: &OpLoopContext<'_, '_>,
+        transition: EtherCATTransition,
+        started: Instant,
+        lockout: PermanentSubdeviceLockout,
+    ) -> EthercatErr {
+        let device_address = lockout.device_address.unwrap_or(0);
+        let reason = format!(
+            "{} (state={:?}, error_flag={}, status_code={:?})",
+            lockout.reason, lockout.state, lockout.error_flag, lockout.status_code
+        );
+        let carrier_down = ctx.carrier_path.as_deref().is_some_and(read_carrier_down);
+
+        if let Err(send_err) = self.op_error_tx.try_send(OpCycleError {
+            cycle: self.cycle.load(Ordering::Acquire),
+            failure: OpCycleFailure::SubdeviceLockedOut {
+                device_address: lockout.device_address,
+                reason: reason.clone(),
+            },
+            consecutive_failures: 0,
+            failure_duration: Duration::ZERO,
+            fatal: true,
+            rescued_retries: 0,
+            carrier_down,
+        }) {
+            tracing::warn!(
+                ?send_err,
+                "Failed to enqueue fatal SubdeviceLockedOut event"
+            );
+        }
+
+        // Record AL snapshot in transition_log before returning typed SubdeviceLockedOut.
+        _ = self
+            .record(
+                transition,
+                ctx.maindevice,
+                started,
+                Err::<(), _>(reason.clone()),
+            )
+            .await;
+
+        EthercatErr::SubdeviceLockedOut {
+            device_address,
+            reason,
+        }
     }
 
     fn publish_inputs_to_buffer(&mut self, group: &OpGroup, maindevice: &MainDevice<'_>) {

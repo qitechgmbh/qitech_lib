@@ -14,8 +14,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{
-    ChannelError, DiagnosticRequest, DiagnosticResponse, EtherCATController, EtherCATState,
-    EthercatErr, MAX_SUBDEVICES, Mailbox, TripleBufProducer,
+    BASE_SUBDEVICE_ADDRESS, ChannelError, DiagnosticRequest, DiagnosticResponse,
+    EtherCATController, EtherCATState, EthercatErr, MAX_SUBDEVICES, Mailbox, TripleBufProducer,
 };
 
 const MAX_REPORTS: usize = 32;
@@ -24,9 +24,6 @@ const MAX_REPORTS: usize = 32;
 /// (up to 75 ms per unreachable subdevice), a dead bus would otherwise stall the state machine
 /// for seconds.
 const SNAPSHOT_DEADLINE: Duration = Duration::from_millis(500);
-
-/// First configured station address ethercrab hands out; the rest are contiguous from here.
-const BASE_SUBDEVICE_ADDRESS: u16 = 0x1000;
 
 /// `AlStatus` (0x0130): low nibble is the state, bit 4 is the error flag.
 const AL_STATUS_STATE_MASK: u16 = 0x000F;
@@ -391,10 +388,11 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
     }
 
     /// Answer at most one pending diagnostic read. Called from every state arm; the one-per-
-    /// iteration cap keeps a busy client from starving the OP loop.
-    pub(crate) async fn service_diagnostic_request(&self, maindevice: &MainDevice<'_>) {
+    /// iteration cap keeps a busy client from starving the OP loop. Returns `true` if a request
+    /// was serviced on this call.
+    pub(crate) async fn service_diagnostic_request(&self, maindevice: &MainDevice<'_>) -> bool {
         let Ok(request) = self.diagnostic_channel.try_recv() else {
-            return;
+            return false;
         };
 
         match request {
@@ -416,6 +414,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                     response_channel.send(DiagnosticResponse::AlStatusSnapshotResponse(statuses));
             }
         }
+        true
     }
 }
 
