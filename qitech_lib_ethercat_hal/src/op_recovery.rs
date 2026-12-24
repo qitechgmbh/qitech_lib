@@ -213,15 +213,30 @@ const fn clamp_min_duration(value: Duration, min: Duration) -> Duration {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoveryMode {
+    LiveOp,
+    StartupRamp,
+}
+
 /// Fixed-capacity per-subdevice state machine coordinating bounded `SAFE-OP -> OP` recovery.
 pub(crate) struct OpRecoveryTracker {
     config: OpRecoveryConfig,
+    mode: RecoveryMode,
     slots: [SlotState; MAX_SUBDEVICES],
     next_poll_index: usize,
 }
 
 impl OpRecoveryTracker {
     pub(crate) const fn new(config: OpRecoveryConfig) -> Self {
+        Self::with_mode(config, RecoveryMode::LiveOp)
+    }
+
+    pub(crate) const fn new_startup_ramp(config: OpRecoveryConfig) -> Self {
+        Self::with_mode(config, RecoveryMode::StartupRamp)
+    }
+
+    const fn with_mode(config: OpRecoveryConfig, mode: RecoveryMode) -> Self {
         let sanitized = OpRecoveryConfig {
             max_attempts: clamp_tracked_limit(config.max_attempts),
             max_recoveries_in_window: clamp_tracked_limit(config.max_recoveries_in_window),
@@ -232,6 +247,7 @@ impl OpRecoveryTracker {
         };
         Self {
             config: sanitized,
+            mode,
             slots: [const { SlotState::new() }; MAX_SUBDEVICES],
             next_poll_index: 0,
         }
@@ -385,6 +401,13 @@ impl OpRecoveryTracker {
 
         slot.inspect_failures = 0;
         slot.ack_attempts_without_clear = 0;
+        if self.mode == RecoveryMode::StartupRamp && !slot.needs_op_after_ack {
+            slot.phase = SlotPhase::NeedInspectStatus {
+                since: now,
+                delay: self.config.op_confirm_timeout,
+            };
+            return InspectDecision::RetryLater;
+        }
         let last_status_code = slot.last_status_code;
         if let Some(decision) =
             self.check_recovery_budget(index, state, false, last_status_code, now)
@@ -482,6 +505,7 @@ impl OpRecoveryTracker {
                 slot.code_read_failures = 0;
                 slot.ack_failures = 0;
                 slot.ack_attempts_without_clear = 0;
+                slot.needs_op_after_ack = false;
                 slot.last_status_code = None;
                 slot.phase = SlotPhase::NeedInspectStatus {
                     since: now,
@@ -545,6 +569,7 @@ impl OpRecoveryTracker {
         now: Instant,
     ) -> Option<InspectDecision> {
         let cooldown = self.budget_cooldown();
+        let mode = self.mode;
         let max_recoveries = self
             .config
             .max_recoveries_in_window
@@ -563,14 +588,17 @@ impl OpRecoveryTracker {
         }
 
         if slot.outage_attempts >= max_attempts || slot.ack_attempts_without_clear >= max_attempts {
-            return Some(slot.exhaust_attempt_budget(
-                index,
-                state,
-                error_flag,
-                status_code,
-                now,
-                cooldown,
-            ));
+            return Some(if mode == RecoveryMode::StartupRamp {
+                slot.lock_out_permanent(PermanentLockoutArgs {
+                    index,
+                    state,
+                    error_flag,
+                    status_code,
+                    reason: LockoutReason::AttemptBudgetExhausted,
+                })
+            } else {
+                slot.exhaust_attempt_budget(index, state, error_flag, status_code, now, cooldown)
+            });
         }
 
         None
@@ -595,6 +623,7 @@ impl OpRecoveryTracker {
             slot.inspect_failures = 0;
             slot.ack_failures = 0;
             slot.ack_attempts_without_clear = slot.ack_attempts_without_clear.saturating_add(1);
+            slot.needs_op_after_ack = true;
             slot.phase = SlotPhase::NeedInspectStatus {
                 since: now,
                 delay: step_interval,
@@ -628,6 +657,7 @@ impl OpRecoveryTracker {
         now: Instant,
     ) {
         let cooldown = self.budget_cooldown();
+        let mode = self.mode;
         let max_attempts = self.config.max_attempts.min(MAX_TRACKED_ATTEMPTS as u32);
         let step_interval = self.config.step_interval;
         let Some(slot) = self.slots.get_mut(index) else {
@@ -639,20 +669,31 @@ impl OpRecoveryTracker {
 
         slot.outage_attempts = slot.outage_attempts.saturating_add(1);
         if outcome == RecoveryWriteOutcome::Succeeded {
+            slot.needs_op_after_ack = false;
             slot.phase = SlotPhase::WaitingForOp { requested_at: now };
             return;
         }
 
         if slot.outage_attempts >= max_attempts {
             let status_code = slot.last_status_code;
-            _ = slot.exhaust_attempt_budget(
-                index,
-                Some(SubDeviceState::SafeOp),
-                false,
-                status_code,
-                now,
-                cooldown,
-            );
+            _ = if mode == RecoveryMode::StartupRamp {
+                slot.lock_out_permanent(PermanentLockoutArgs {
+                    index,
+                    state: Some(SubDeviceState::SafeOp),
+                    error_flag: false,
+                    status_code,
+                    reason: LockoutReason::AttemptBudgetExhausted,
+                })
+            } else {
+                slot.exhaust_attempt_budget(
+                    index,
+                    Some(SubDeviceState::SafeOp),
+                    false,
+                    status_code,
+                    now,
+                    cooldown,
+                )
+            };
             return;
         }
 
@@ -720,6 +761,7 @@ struct SlotState {
     code_read_failures: u32,
     ack_failures: u32,
     ack_attempts_without_clear: u32,
+    needs_op_after_ack: bool,
     dropped_at: Option<Instant>,
     last_status_code: Option<AlStatusCode>,
     pending_event: Option<RecoveryEvent>,
@@ -737,6 +779,7 @@ impl SlotState {
             code_read_failures: 0,
             ack_failures: 0,
             ack_attempts_without_clear: 0,
+            needs_op_after_ack: false,
             dropped_at: None,
             last_status_code: None,
             pending_event: None,
@@ -778,6 +821,7 @@ impl SlotState {
         self.code_read_failures = 0;
         self.ack_failures = 0;
         self.ack_attempts_without_clear = 0;
+        self.needs_op_after_ack = false;
         self.dropped_at = None;
         self.last_status_code = None;
     }
@@ -1429,5 +1473,221 @@ mod tests {
             init_drop.next_action(t0 + Duration::from_millis(5)),
             Some(RecoveryAction::InspectStatus { index: 0 })
         );
+    }
+
+    #[test]
+    fn startup_ramp_waits_passively_on_clean_safeop_without_rewriting_op_or_locking_out() {
+        let mut tracker = OpRecoveryTracker::new_startup_ramp(OpRecoveryConfig {
+            enabled: true,
+            max_attempts: 2,
+            op_confirm_timeout: Duration::from_millis(1_000),
+            step_interval: Duration::from_millis(50),
+            ..OpRecoveryConfig::default()
+        });
+        let mut now = Instant::now();
+        tracker.observe_states(&[SubDeviceState::SafeOp], now);
+
+        for round in 0..10 {
+            assert_eq!(
+                tracker.next_action(now),
+                Some(RecoveryAction::InspectStatus { index: 0 }),
+                "round {round} should only inspect status"
+            );
+            assert_eq!(
+                tracker.on_inspect_status_result(0, Ok(0x0004), now),
+                InspectDecision::RetryLater
+            );
+            assert!(!tracker.is_locked_out(0));
+            assert_eq!(tracker.take_event(), None);
+            assert_eq!(tracker.next_action(now + Duration::from_millis(999)), None);
+            now += Duration::from_millis(1_000);
+        }
+
+        tracker.observe_states(&[SubDeviceState::Op], now);
+        assert_eq!(
+            tracker.take_event(),
+            Some(RecoveryEvent::Recovered {
+                index: 0,
+                outage_attempts: 0,
+                downtime: Duration::from_secs(10),
+                last_status_code: None,
+            })
+        );
+    }
+
+    #[test]
+    fn startup_ramp_recovers_pll_error_and_locks_out_permanently_on_exhaustion() {
+        let mut tracker = OpRecoveryTracker::new_startup_ramp(OpRecoveryConfig {
+            enabled: true,
+            max_attempts: 2,
+            op_confirm_timeout: Duration::from_millis(1_000),
+            step_interval: Duration::from_millis(50),
+            ..OpRecoveryConfig::default()
+        });
+        let t0 = Instant::now();
+        tracker.observe_states(&[SubDeviceState::SafeOp], t0);
+
+        // Initial clean SafeOp waits passively.
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t0),
+            InspectDecision::RetryLater
+        );
+
+        // PLL error -> ACK -> clean SafeOp must now emit WriteOp once.
+        let t1 = t0 + Duration::from_millis(1_000);
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0014), t1),
+            InspectDecision::NeedsCode {
+                raw_al_status: 0x0014
+            }
+        );
+        assert_eq!(
+            tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t1),
+            InspectDecision::NeedsAck {
+                raw_al_status: 0x0014,
+                status_code: Some(AlStatusCode::PllError),
+            }
+        );
+        tracker.on_write_result(
+            0,
+            RecoveryWriteKind::Ack,
+            RecoveryWriteOutcome::Succeeded,
+            t1,
+        );
+
+        let t2 = t1 + Duration::from_millis(50);
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t2),
+            InspectDecision::NeedsOpRequest {
+                raw_al_status: 0x0004
+            }
+        );
+        tracker.on_write_result(
+            0,
+            RecoveryWriteKind::OpRequest,
+            RecoveryWriteOutcome::Succeeded,
+            t2,
+        );
+
+        // Subsequent clean SafeOp returns to passive waiting without spending attempt #2.
+        let t3 = t2 + Duration::from_millis(1_000);
+        tracker.observe_states(&[SubDeviceState::SafeOp], t3);
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t3),
+            InspectDecision::RetryLater
+        );
+        assert!(!tracker.is_locked_out(0));
+        assert_eq!(tracker.take_event(), None);
+
+        // Second PLL error uses attempt #2; third PLL error locks out permanently (no 60 s cooldown).
+        let t4 = t3 + Duration::from_millis(1_000);
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0014), t4),
+            InspectDecision::NeedsCode {
+                raw_al_status: 0x0014
+            }
+        );
+        assert_eq!(
+            tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t4),
+            InspectDecision::NeedsAck {
+                raw_al_status: 0x0014,
+                status_code: Some(AlStatusCode::PllError),
+            }
+        );
+        tracker.on_write_result(
+            0,
+            RecoveryWriteKind::Ack,
+            RecoveryWriteOutcome::Succeeded,
+            t4,
+        );
+
+        let t5 = t4 + Duration::from_millis(50);
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t5),
+            InspectDecision::NeedsOpRequest {
+                raw_al_status: 0x0004
+            }
+        );
+        tracker.on_write_result(
+            0,
+            RecoveryWriteKind::OpRequest,
+            RecoveryWriteOutcome::Succeeded,
+            t5,
+        );
+
+        let t6 = t5 + Duration::from_millis(1_000);
+        tracker.observe_states(&[SubDeviceState::SafeOp], t6);
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0014), t6),
+            InspectDecision::NeedsCode {
+                raw_al_status: 0x0014
+            }
+        );
+        assert_eq!(
+            tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t6),
+            InspectDecision::LockedOut {
+                state: Some(SubDeviceState::SafeOp),
+                error_flag: true,
+                status_code: Some(AlStatusCode::PllError),
+                reason: LockoutReason::AttemptBudgetExhausted,
+            }
+        );
+        assert_eq!(
+            tracker.take_event(),
+            Some(RecoveryEvent::LockedOut {
+                index: 0,
+                state: Some(SubDeviceState::SafeOp),
+                error_flag: true,
+                status_code: Some(AlStatusCode::PllError),
+                reason: LockoutReason::AttemptBudgetExhausted,
+            })
+        );
+        assert!(!tracker.has_active_work());
+    }
+
+    #[test]
+    fn startup_ramp_op_write_failure_exhaustion_emits_permanent_lockout() {
+        let mut tracker = OpRecoveryTracker::new_startup_ramp(OpRecoveryConfig {
+            enabled: true,
+            max_attempts: 1,
+            step_interval: Duration::from_millis(50),
+            ..OpRecoveryConfig::default()
+        });
+        let t0 = Instant::now();
+        tracker.observe_states(&[SubDeviceState::SafeOp], t0);
+        _ = tracker.on_inspect_status_result(0, Ok(0x0014), t0);
+        _ = tracker.on_inspect_code_result(0, Ok(AlStatusCode::PllError), t0);
+        tracker.on_write_result(
+            0,
+            RecoveryWriteKind::Ack,
+            RecoveryWriteOutcome::Succeeded,
+            t0,
+        );
+
+        let t1 = t0 + Duration::from_millis(50);
+        assert_eq!(
+            tracker.on_inspect_status_result(0, Ok(0x0004), t1),
+            InspectDecision::NeedsOpRequest {
+                raw_al_status: 0x0004
+            }
+        );
+        tracker.on_write_result(
+            0,
+            RecoveryWriteKind::OpRequest,
+            RecoveryWriteOutcome::Failed,
+            t1,
+        );
+        assert_eq!(
+            tracker.take_event(),
+            Some(RecoveryEvent::LockedOut {
+                index: 0,
+                state: Some(SubDeviceState::SafeOp),
+                error_flag: false,
+                status_code: Some(AlStatusCode::PllError),
+                reason: LockoutReason::AttemptBudgetExhausted,
+            })
+        );
+        assert!(tracker.is_locked_out(0));
+        assert!(!tracker.has_active_work());
     }
 }

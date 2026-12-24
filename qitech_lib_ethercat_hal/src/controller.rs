@@ -807,7 +807,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             op_state: SubdeviceOpState::default(),
             op_recovery: OpRecoveryTracker::new(self.current_config.op_recovery),
             ramp: OpRampState {
-                recovery: OpRecoveryTracker::new(self.current_config.op_recovery),
+                recovery: OpRecoveryTracker::new_startup_ramp(self.current_config.op_recovery),
                 started: Instant::now(),
                 not_all_op_cycles: 0,
             },
@@ -1080,13 +1080,16 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 .await);
         }
         if state.ramp.recovery.has_active_work() && state.failure_tracker.is_stable_for_recovery() {
-            service_op_recovery(
+            if !service_op_recovery(
                 &mut state.ramp.recovery,
                 ctx.maindevice,
                 addresses,
                 cycle_start,
             )
-            .await;
+            .await
+            {
+                state.failure_tracker.reset_stable_cycles();
+            }
             if let Some(lockout) = drain_recovery_events(&mut state.ramp.recovery, addresses, true)
             {
                 return Err(self
