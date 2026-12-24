@@ -126,6 +126,10 @@ where
     op_error_tx: SyncSender<OpCycleError>,
     /// Elapsed failure duration before cached OP masks are cleared to stale
     op_mask_stale_threshold: Duration,
+    /// Active SyncManager watchdogs tracked for SafeOp `0x001F` fallback and stale threshold
+    configured_watchdogs: Vec<ethercrab_impl::ConfiguredWatchdog>,
+    /// Whether all subdevices on the bus were inspected for SyncManager watchdogs
+    watchdog_bus_coverage: ethercrab_impl::WatchdogBusCoverage,
     /// Set once the TX/RX thread is spawned on the transition out of Init
     tx_rx_thread: Option<JoinHandle<Result<(), String>>>,
     input_producer: P,
@@ -170,6 +174,8 @@ where
             transition_log,
             op_error_tx,
             op_mask_stale_threshold: op_cycle::OP_MASK_STALE_THRESHOLD,
+            configured_watchdogs: Vec::new(),
+            watchdog_bus_coverage: ethercrab_impl::WatchdogBusCoverage::Partial,
             tx_rx_thread: None,
             input_producer: input,
             output_consumer: output,
@@ -930,6 +936,14 @@ pub struct MasterConfiguration {
     /// mailbox/SDO PDUs), paired with `RetryBehaviour::Count(2)` (up to `3 * pdu_timeout`
     /// worst-case per exchange; default `25 ms` -> `75 ms`).
     pub pdu_timeout: Duration,
+    /// Optional minimum SyncManager watchdog (`0x0420`) applied to subdevices before `SafeOp`.
+    /// Only raises active watchdogs shorter than this duration (`Duration::ZERO` is a no-op;
+    /// never lowers an existing register value). Raising `0x0420` delays hardware output cutoff
+    /// on communication loss. Defaults to `None`, leaving each subdevice's current `0x0420`
+    /// register untouched (note: values written by an earlier run persist in ESC RAM until power
+    /// cycle). If a subdevice rejects a raised value with AL status `0x001F`, the master
+    /// automatically restores the previously read pre-write register value.
+    pub default_sync_manager_watchdog: Option<Duration>,
 }
 
 impl Default for MasterConfiguration {
@@ -944,6 +958,7 @@ impl Default for MasterConfiguration {
             max_consecutive_tx_rx_failures: 5,
             max_consecutive_failure_duration: None,
             pdu_timeout: Duration::from_millis(25),
+            default_sync_manager_watchdog: None,
         }
     }
 }

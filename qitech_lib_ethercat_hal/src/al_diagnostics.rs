@@ -213,7 +213,8 @@ impl fmt::Debug for TransitionLog {
     }
 }
 
-fn decode_al_status(raw: u16) -> (Option<SubDeviceState>, bool) {
+/// Decodes raw `AlStatus` (`0x0130`) into `(state, error_flag)`.
+pub(crate) fn decode_al_status(raw: u16) -> (Option<SubDeviceState>, bool) {
     let state = SubDeviceState::unpack_from_slice(&[(raw & AL_STATUS_STATE_MASK) as u8]).ok();
     (state, raw & AL_STATUS_ERROR_FLAG != 0)
 }
