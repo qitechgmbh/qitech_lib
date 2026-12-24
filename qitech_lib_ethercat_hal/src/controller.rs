@@ -92,6 +92,7 @@ struct OpRampState {
 
 struct OpLoopState {
     is_all_op: bool,
+    needs_phase_align: bool,
     dc_frame_pi_state: DcFramePiState,
     failure_tracker: OpFailureTracker,
     op_state: SubdeviceOpState,
@@ -117,6 +118,15 @@ const DC_STATIC_SYNC_MIN_SAMPLES: u32 = 8;
 // 10 s gives ~400 25 ms windows so EMA(64) settles below 300 ns even after a multi-ms first sample.
 const DC_STATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 const SAFEOP_DC_WARMUP_CYCLES: u32 = 100;
+const MAX_SAFEOP_DC_WARMUP_CYCLES: u32 = 5_000;
+
+fn safeop_dc_warmup_cycles(start_delay: Duration, target_cycle_time_us: usize) -> u32 {
+    let cycle_us = (target_cycle_time_us as u128).max(1);
+    let start_delay_cycles = start_delay.as_micros().div_ceil(cycle_us);
+    start_delay_cycles
+        .saturating_add(u128::from(SAFEOP_DC_WARMUP_CYCLES))
+        .min(u128::from(MAX_SAFEOP_DC_WARMUP_CYCLES)) as u32
+}
 
 fn setup_tx_rx_thread(
     interface: String,
@@ -452,8 +462,8 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         // so mlockall does not stall the loop during the OP ramp.
         self.apply_op_optimizations()?;
 
-        let dc_pi_state = self.run_safeop_dc_warmup(&group, maindevice, spinner)?;
         self.populate_subdevice_pdo_offsets(&group, maindevice);
+        let dc_pi_state = self.run_safeop_dc_warmup(&group, maindevice, spinner)?;
 
         let group_op = rt.block_on(self.guard(
             EtherCATTransition::SafeOpToOpRequest,
@@ -486,22 +496,34 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
             spinner,
             cycle_time_ns: self.current_config.target_cycle_time_us as i64 * 1000,
         };
+        let warmup_cycles = safeop_dc_warmup_cycles(
+            self.current_config.dc_config.start_delay,
+            self.current_config.target_cycle_time_us,
+        );
         let warmup_started = Instant::now();
         let mut warmup_failures: u32 = 0;
         let mut is_all_safe = false;
+        let mut phase_aligned = false;
 
-        for _ in 0..SAFEOP_DC_WARMUP_CYCLES {
+        for _ in 0..warmup_cycles {
             let cycle_start = Instant::now();
             is_all_safe = rt
                 .block_on(group.tx_rx_dc(maindevice))
                 .map(|res| {
                     warmup_failures = 0;
-                    self.calc_frame_timing(
-                        cycle_start,
-                        &res.extra,
-                        &mut dc_pi_state,
-                        warmup_ctx.cycle_time_ns,
-                    );
+                    if !phase_aligned {
+                        phase_aligned = true;
+                        self.dc_system_time_ns
+                            .store(res.extra.dc_system_time, Relaxed);
+                        self.next_cycle = Instant::now() + res.extra.next_cycle_wait;
+                    } else {
+                        self.calc_frame_timing(
+                            cycle_start,
+                            &res.extra,
+                            &mut dc_pi_state,
+                            warmup_ctx.cycle_time_ns,
+                        );
+                    }
                     spinner.sleep_until(self.next_cycle);
                     res.is_in_state(SubDeviceState::SafeOp)
                 })
@@ -722,6 +744,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
         };
         let mut state = OpLoopState {
             is_all_op: false,
+            needs_phase_align: true,
             dc_frame_pi_state,
             failure_tracker: OpFailureTracker::new(OpFailureLimits {
                 max_consecutive_failures: self.current_config.max_consecutive_tx_rx_failures,
@@ -778,12 +801,19 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                 }
             };
 
-            self.calc_frame_timing(
-                cycle_start,
-                &response.extra,
-                &mut state.dc_frame_pi_state,
-                ctx.cycle_time_ns,
-            );
+            if state.needs_phase_align {
+                state.needs_phase_align = false;
+                self.dc_system_time_ns
+                    .store(response.extra.dc_system_time, Relaxed);
+                self.next_cycle = Instant::now() + response.extra.next_cycle_wait;
+            } else {
+                self.calc_frame_timing(
+                    cycle_start,
+                    &response.extra,
+                    &mut state.dc_frame_pi_state,
+                    ctx.cycle_time_ns,
+                );
+            }
 
             if !state.is_all_op {
                 let ramp_status = self
@@ -1181,6 +1211,7 @@ impl EtherCATController<Arc<Mailbox>, TripleBufProducer> {
                         PreopResult::PreopPdiDc(preop_pdi_dc) => {
                             group = None;
                             group_preop_pdi_dc = Some(preop_pdi_dc);
+                            continue;
                         }
                     }
                 }
@@ -1408,6 +1439,7 @@ impl DcStaticSyncState {
 #[cfg(test)]
 mod tests {
     use std::panic::catch_unwind;
+    use std::time::Duration;
 
     use ethercrab::DcSupport;
     use ethercrab::error::Error;
@@ -1417,8 +1449,11 @@ mod tests {
     use super::DcDiffSample;
     use super::DcFramePiState;
     use super::DcStaticSyncState;
+    use super::MAX_SAFEOP_DC_WARMUP_CYCLES;
+    use super::SAFEOP_DC_WARMUP_CYCLES;
     use super::compute_dc_frame_period_ns;
     use super::panic_message;
+    use super::safeop_dc_warmup_cycles;
     use super::should_poll_dc_sync_diff;
 
     #[test]
@@ -1562,5 +1597,29 @@ mod tests {
         assert!(state.record_window(&clean_samples, |idx, err| format!("{idx}: {err}")));
         assert_eq!(state.valid_samples, DC_STATIC_SYNC_MIN_SAMPLES + 1);
         assert_eq!(state.last_error, None);
+    }
+
+    #[test]
+    fn safeop_dc_warmup_cycles_covers_start_delay_cap_and_zero_cycle_time() {
+        assert_eq!(
+            safeop_dc_warmup_cycles(Duration::ZERO, 1_000),
+            SAFEOP_DC_WARMUP_CYCLES
+        );
+        assert_eq!(
+            safeop_dc_warmup_cycles(Duration::from_millis(200), 1_000),
+            200 + SAFEOP_DC_WARMUP_CYCLES
+        );
+        assert_eq!(
+            safeop_dc_warmup_cycles(Duration::from_millis(100), 500),
+            200 + SAFEOP_DC_WARMUP_CYCLES
+        );
+        assert_eq!(
+            safeop_dc_warmup_cycles(Duration::from_secs(60), 1_000),
+            MAX_SAFEOP_DC_WARMUP_CYCLES
+        );
+        assert_eq!(
+            safeop_dc_warmup_cycles(Duration::from_millis(1), 0),
+            1_000 + SAFEOP_DC_WARMUP_CYCLES
+        );
     }
 }
